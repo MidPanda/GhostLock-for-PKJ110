@@ -48,10 +48,17 @@ _rebuild.bat          # Windows
 adb push build/oppo-findx8ultra/bin/preload.so /data/local/tmp/gl-aso.so
 # 建议重启后等 uptime >= 3 分钟，成功概率高
 cd /data/local/tmp
-GHOSTLOCK_MAGICA=1 DEBUG=1 LD_PRELOAD=./gl-aso.so /system/bin/true
+GHOSTLOCK_MAGICA=1 LD_PRELOAD=./gl-aso.so timeout 115 /system/bin/true
 ```
 
 不带 `DEBUG=1` 时只打印每步状态标记和最终结果（`ROOT 成功` / `ROOT 失败`），带了会输出完整诊断日志。
+
+成功的样子：
+
+```
+【7/7 获取ROOT】成功
+```
+之后 `su -c id` 输出 `uid=0(root) context=u:r:ksu:s0`。
 
 调试用的环境变量（仅泄漏实验，不拿 root）：`GHOSTLOCK_SLIDE_ONLY`、`GHOSTLOCK_BOOT_ID_LEAK_ONLY`、`GHOSTLOCK_FOPS_PI_ONLY`、`GHOSTLOCK_KERNELSNITCH_ONLY`、`GHOSTLOCK_FOPS_DRYRUN`、`GHOSTLOCK_FORCE_KASLR_BASE`。
 
@@ -59,7 +66,22 @@ GHOSTLOCK_MAGICA=1 DEBUG=1 LD_PRELOAD=./gl-aso.so /system/bin/true
 
 `src/magica.c` 的 Magica 加载路径已对齐上游 [KernelSU](https://github.com/tiann/KernelSU) v3.3.0（`ksud late-load`、`init_module` + vermagic 修复）。v3.3.0 的模块是 `android15-6.6` KMI、子版本与本机不同，加载时会自动修 vermagic。
 
-`kernelsu.ko` / `ksud` 不在本仓库里，请从 KernelSU v3.3.0 release 获取（`lkm-aarch64-android15-6.6_kernelsu.ko`、`ksud-aarch64-linux-android`）。
+`kernelsu.ko` / `ksud` 不在本仓库里，请从 KernelSU v3.3.0 release 获取：
+
+| 工件 | 大小 | SHA256 |
+|---|---|---|
+| `lkm-aarch64-android15-6.6_kernelsu.ko` | 315176 | `c31d994aaf285e7bf4cf1ec38c2bbf2d7f303d1a4a7d616405bcd9f850d684e5` |
+| `ksud-aarch64-linux-android` | 6286568 | `8614de6cdc2233c71fd0d1c64381ea10fbe6658651bae9b5a8dab4fe08e6344b` |
+
+两种加载方式：
+
+1. **ksud late-load**（UMH root 脚本走的就是这条）：把 `ksud` 放到设备上，由脚本执行
+   `ksud late-load --package-name me.weishu.kernelsu --allow-shell`。
+2. **直接内存加载**（回退路径）：把 `.ko` 推到 `/data/local/tmp/kernelsu.ko`，
+   由 `magica.c` 自己调 `init_module`（环境变量 `GHOSTLOCK_MAGICA_MODULE` 可改路径，
+   `KSU_KMI` 可改 KMI，默认 `android15-6.6`）。
+
+详见 `docs/ksu-artifacts.md` 和 `docs/ksu-sync-v3.3.0.md`。
 
 ## 目录结构
 
@@ -76,6 +98,7 @@ src/preload.c         LD_PRELOAD 构造函数
 src/targets/          设备专属偏移（PKJ110）
 src/kernelsnitch/     泄漏原语（来自上游）
 build/                预构建产物
+docs/                 KernelSU 溯源与同步说明
 ```
 
 ## 鸣谢
