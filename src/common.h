@@ -345,7 +345,7 @@ extern ssize_t slide_bootid_restore_ret;
 
 int install_android_root(int fd);
 
-/* KernelSU Magica jailbreak mode (PR #3268) — magica.c */
+/* KernelSU Magica jailbreak mode (PR #3268, synced to v3.3.0) — magica.c */
 int magica_enable_adb_root(uint16_t port);
 int magica_post_cleanup(void);
 int magica_load_module(const char *path, const char *params);

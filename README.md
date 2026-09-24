@@ -58,10 +58,45 @@ GHOSTLOCK_MAGICA=1 LD_PRELOAD=./gl-aso.so timeout 115 /system/bin/true
 Without `DEBUG=1` it only prints the per-step markers and the final
 verdict (`ROOT 成功` / `ROOT 失败`). With it, the full diagnostic log.
 
+Success looks like:
+
+```
+【7/7 获取ROOT】成功
+```
+and then `su -c id` printing `uid=0(root) context=u:r:ksu:s0`.
+
 Debug env vars (leak experiments, no root): `GHOSTLOCK_SLIDE_ONLY`,
 `GHOSTLOCK_BOOT_ID_LEAK_ONLY`, `GHOSTLOCK_FOPS_PI_ONLY`,
 `GHOSTLOCK_KERNELSNITCH_ONLY`, `GHOSTLOCK_FOPS_DRYRUN`,
 `GHOSTLOCK_FORCE_KASLR_BASE`.
+
+## KernelSU
+
+The Magica load path in `src/magica.c` is aligned with upstream
+[KernelSU](https://github.com/tiann/KernelSU) v3.3.0 (`ksud late-load`,
+`init_module` + vermagic repair). The v3.3.0 module is built for
+`android15-6.6` but a different sublevel than this device, so the loader
+repairs the vermagic on the fly.
+
+`kernelsu.ko` / `ksud` are not part of this repo — grab them from the
+KernelSU v3.3.0 release:
+
+| Asset | Size | SHA256 |
+|---|---|---|
+| `lkm-aarch64-android15-6.6_kernelsu.ko` | 315176 | `c31d994aaf285e7bf4cf1ec38c2bbf2d7f303d1a4a7d616405bcd9f850d684e5` |
+| `ksud-aarch64-linux-android` | 6286568 | `8614de6cdc2233c71fd0d1c64381ea10fbe6658651bae9b5a8dab4fe08e6344b` |
+
+Two ways to load it:
+
+1. **ksud late-load** (what the UMH root script does): put `ksud` somewhere
+   on the device and let the script exec
+   `ksud late-load --package-name me.weishu.kernelsu --allow-shell`.
+2. **direct in-memory load** (fallback): push the `.ko` to
+   `/data/local/tmp/kernelsu.ko` and let `magica.c` call `init_module`
+   itself (env `GHOSTLOCK_MAGICA_MODULE` overrides the path,
+   `KSU_KMI` overrides the KMI, default `android15-6.6`).
+
+See `docs/ksu-artifacts.md` and `docs/ksu-sync-v3.3.0.md`.
 
 ## Layout
 
@@ -78,6 +113,7 @@ src/preload.c         LD_PRELOAD constructor
 src/targets/          device-specific offsets (PKJ110)
 src/kernelsnitch/     leak primitives (from upstream)
 build/                prebuilt artifacts
+docs/                 KernelSU provenance + sync notes
 ```
 
 ## Thanks
