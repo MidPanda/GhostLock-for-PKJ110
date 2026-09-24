@@ -63,6 +63,18 @@ Debug env vars (leak experiments, no root): `GHOSTLOCK_SLIDE_ONLY`,
 `GHOSTLOCK_KERNELSNITCH_ONLY`, `GHOSTLOCK_FOPS_DRYRUN`,
 `GHOSTLOCK_FORCE_KASLR_BASE`.
 
+## KernelSU
+
+The Magica load path in `src/magica.c` is aligned with upstream
+[KernelSU](https://github.com/tiann/KernelSU) v3.3.0 (`ksud late-load`,
+`init_module` + vermagic repair). The v3.3.0 module is built for
+`android15-6.6` but a different sublevel than this device, so the loader
+repairs the vermagic on the fly.
+
+`kernelsu.ko` / `ksud` are not part of this repo — grab them from the
+KernelSU v3.3.0 release (`lkm-aarch64-android15-6.6_kernelsu.ko` and
+`ksud-aarch64-linux-android`).
+
 ## Layout
 
 ```

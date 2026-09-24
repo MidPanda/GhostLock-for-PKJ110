@@ -55,6 +55,12 @@ GHOSTLOCK_MAGICA=1 DEBUG=1 LD_PRELOAD=./gl-aso.so /system/bin/true
 
 调试用的环境变量（仅泄漏实验，不拿 root）：`GHOSTLOCK_SLIDE_ONLY`、`GHOSTLOCK_BOOT_ID_LEAK_ONLY`、`GHOSTLOCK_FOPS_PI_ONLY`、`GHOSTLOCK_KERNELSNITCH_ONLY`、`GHOSTLOCK_FOPS_DRYRUN`、`GHOSTLOCK_FORCE_KASLR_BASE`。
 
+## KernelSU
+
+`src/magica.c` 的 Magica 加载路径已对齐上游 [KernelSU](https://github.com/tiann/KernelSU) v3.3.0（`ksud late-load`、`init_module` + vermagic 修复）。v3.3.0 的模块是 `android15-6.6` KMI、子版本与本机不同，加载时会自动修 vermagic。
+
+`kernelsu.ko` / `ksud` 不在本仓库里，请从 KernelSU v3.3.0 release 获取（`lkm-aarch64-android15-6.6_kernelsu.ko`、`ksud-aarch64-linux-android`）。
+
 ## 目录结构
 
 ```
