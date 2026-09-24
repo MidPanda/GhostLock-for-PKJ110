@@ -449,312 +449,263 @@ static int magica_read_file(const char *path, unsigned char **out,
   return 0;
 }
 
-/* Resolve one undefined symbol against a cached in-memory kallsyms dump.
- * kernelsu.ko has hundreds of UNDEF symbols; re-scanning the ~5MB
- * /proc/kallsyms per symbol blew the 115s timeout (run94 hung after
- * kptr_restrict). Load the file once and scan lines in memory.
- * run98: even the initial stdio fread() of /proc/kallsyms hung forever —
- * use raw read(2) with a 2MB cap (core text symbols sort first in
- * address order; that covers all UNDEF names the ko needs) and a SIGALRM
- * guard so the load can never wedge the exploit. */
-static char *g_kallsyms_cache;
-static size_t g_kallsyms_cache_len;
-/* AUDIT BUG-2: seq_file lseek to a 2MB+ offset makes the kernel REPLAY
- * the whole iteration from the start (same cost as the full read that
- * wedged run107/109) — so keep ONE fd open and extend by sequential
- * read(2) on it. No lseek, no reopen. */
-static int g_kallsyms_fd = -1;
-/* one-pass symbol index: (name, addr) array built from the cache.
- * 200 UNDEF symbols × a full 2MB memchr scan took 40-80s (run110 hit the
- * 115s timeout during "resolving"). Index once, then lookup is a plain
- * strncmp walk over ~80k entries. Declared here so cache_extend can
- * invalidate it after realloc moves the cache. */
-struct ksym {
-  char *name;
-  uint64_t addr;
+/* ---- kallsyms streaming walk (ksuinit::kernel_symbols_iter) ----
+ *
+ * ksuinit opens /proc/kallsyms once and streams it line by line, stopping
+ * as soon as a module symbol line appears (a line with more than the three
+ * addr/type/name fields). We do the same with raw read(2) buffering rather
+ * than stdio — a bulk stdio read of this seq_file wedged earlier runs.
+ *
+ * Android ships kptr_restrict=2: even root reads kallsyms addresses as 0.
+ * ksuinit lowers it to 1 for the walk and restores the original string via
+ * Kptr::Drop on EVERY exit path; the guard below mirrors that RAII.
+ */
+#define MAGICA_KPTR_PATH "/proc/sys/kernel/kptr_restrict"
+#define MAGICA_KALLSYMS_PATH "/proc/kallsyms"
+/* Upstream stops purely on the module-symbol boundary. Keep a generous cap
+ * anyway so a wedged/malformed seq_file can never spin the exploit forever
+ * — real kernels expose well under half a million lines. */
+#define MAGICA_KALLSYMS_MAX_LINES (4u << 20)
+
+struct magica_kptr_guard {
+  int active;
+  char saved[32];
 };
-static struct ksym *g_syms;
-static size_t g_syms_cnt;
-/* 2MB initial read is the reliable size (run104 ok; 4MB/16MB hung in D
- * state). On unresolved symbols, extend by 1MB chunks via lseek+read —
- * each chunk is alarm-guarded so a wedged seq_file costs one chunk, not
- * the whole exploit. */
-#define KALLSYMS_CACHE_INIT (2u << 20)
-#define KALLSYMS_CACHE_CHUNK (1u << 20)
-#define KALLSYMS_CACHE_MAX (8u << 20)
 
-static void ksym_alarm_nop(int sig) {
-  (void)sig;
-}
-
-static int magica_kallsyms_cache_load(void) {
-  if (g_kallsyms_cache) {
-    return 0;
-  }
-  int fd = open("/proc/kallsyms", O_RDONLY | O_CLOEXEC);
+static int magica_kptr_restrict_lower(struct magica_kptr_guard *g) {
+  g->active = 0;
+  g->saved[0] = '\0';
+  int fd = open(MAGICA_KPTR_PATH, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     return -1;
   }
-  struct sigaction sa_old;
-  struct sigaction sa_new;
-  memset(&sa_new, 0, sizeof(sa_new));
-  sa_new.sa_handler = ksym_alarm_nop;
-  sigemptyset(&sa_new.sa_mask);
-  sa_new.sa_flags = 0;
-  sigaction(SIGALRM, &sa_new, &sa_old);
-  alarm(5);
-
-  char *buf = malloc(KALLSYMS_CACHE_INIT);
-  if (!buf) {
-    alarm(0);
-    sigaction(SIGALRM, &sa_old, NULL);
-    close(fd);
+  ssize_t n = read(fd, g->saved, sizeof(g->saved) - 1);
+  close(fd);
+  if (n <= 0) {
     return -1;
   }
-  size_t len = 0;
-  while (len < KALLSYMS_CACHE_INIT) {
-    ssize_t n = read(fd, buf + len, KALLSYMS_CACHE_INIT - len);
-    if (n < 0) {
-      if (errno == EINTR) {
-        pr_warning("magica: kallsyms read interrupted at %zu bytes\n", len);
-        break;
-      }
-      break;
-    }
-    if (n == 0) {
-      break;
-    }
-    len += (size_t)n;
-  }
-  alarm(0);
-  sigaction(SIGALRM, &sa_old, NULL);
-  if (len == 0) {
-    free(buf);
-    close(fd);
+  g->saved[n] = '\0';
+  int w = open(MAGICA_KPTR_PATH, O_WRONLY | O_CLOEXEC);
+  if (w < 0) {
     return -1;
   }
-  g_kallsyms_cache = buf;
-  g_kallsyms_cache_len = len;
-  /* keep the fd open for sequential extends (no lseek on seq_file) */
-  g_kallsyms_fd = fd;
+  ssize_t wn = write(w, "1", 1);
+  close(w);
+  if (wn != 1) {
+    return -1;
+  }
+  g->active = 1;
+  pr_info("magica: kptr_restrict %d -> 1 (kallsyms addresses visible)\n",
+          atoi(g->saved));
+  fsync(STDERR_FILENO);
   return 0;
 }
 
-/* append the next chunk: sequential read on the SAME fd — lseek on a
- * seq_file replays the whole iteration (run107/109 wedged that way). */
-static int magica_kallsyms_cache_extend(void) {
-  if (!g_kallsyms_cache || g_kallsyms_fd < 0 ||
-      g_kallsyms_cache_len >= KALLSYMS_CACHE_MAX) {
-    return -1;
+/* Kptr::Drop parity: restore the pre-exploit value; safe to call twice. */
+static void magica_kptr_restrict_restore(struct magica_kptr_guard *g) {
+  if (!g->active) {
+    return;
   }
-  struct sigaction sa_old;
-  struct sigaction sa_new;
-  memset(&sa_new, 0, sizeof(sa_new));
-  sa_new.sa_handler = ksym_alarm_nop;
-  sigemptyset(&sa_new.sa_mask);
-  sa_new.sa_flags = 0;
-  sigaction(SIGALRM, &sa_new, &sa_old);
-  alarm(5);
+  int w = open(MAGICA_KPTR_PATH, O_WRONLY | O_CLOEXEC);
+  if (w >= 0) {
+    (void)write(w, g->saved, strlen(g->saved));
+    close(w);
+    pr_info("magica: kptr_restrict restored to %d\n", atoi(g->saved));
+    fsync(STDERR_FILENO);
+  }
+  g->active = 0;
+}
 
-  size_t want = KALLSYMS_CACHE_CHUNK;
-  if (g_kallsyms_cache_len + want > KALLSYMS_CACHE_MAX) {
-    want = KALLSYMS_CACHE_MAX - g_kallsyms_cache_len;
+struct magica_line_stream {
+  int fd;
+  char buf[1 << 16];
+  size_t len;      /* valid bytes in buf */
+  size_t consumed; /* bytes handed to the caller since the last compaction */
+};
+
+/* Return 1 with out/out_len pointing into the stream buffer (NOT
+ * NUL-terminated), 0 at EOF, -1 on read error.
+ *
+ * The returned pointer aliases r->buf, so compaction of the consumed
+ * prefix must wait until the NEXT call — otherwise the memmove would
+ * overwrite the very line we just handed back (off-by-one-line bug). */
+static int magica_stream_next_line(struct magica_line_stream *r, char **out,
+                                   size_t *out_len) {
+  if (r->consumed > 0) {
+    memmove(r->buf, r->buf + r->consumed, r->len - r->consumed);
+    r->len -= r->consumed;
+    r->consumed = 0;
   }
-  char *nbuf = realloc(g_kallsyms_cache, g_kallsyms_cache_len + want);
-  if (!nbuf) {
-    alarm(0);
-    sigaction(SIGALRM, &sa_old, NULL);
-    return -1;
-  }
-  g_kallsyms_cache = nbuf;
-  size_t got = 0;
-  while (got < want) {
-    ssize_t n = read(g_kallsyms_fd,
-                     g_kallsyms_cache + g_kallsyms_cache_len + got,
-                     want - got);
+  for (;;) {
+    char *nl = memchr(r->buf, '\n', r->len);
+    if (nl != NULL) {
+      size_t n = (size_t)(nl - r->buf);
+      *out = r->buf;
+      *out_len = n;
+      r->consumed = n + 1; /* compact on the next call, not now */
+      return 1;
+    }
+    if (r->len == sizeof(r->buf)) {
+      /* A kallsyms line never approaches 64 KiB; drop the overlong
+       * buffer rather than grow it without bound. */
+      r->len = 0;
+    }
+    ssize_t n = read(r->fd, r->buf + r->len, sizeof(r->buf) - r->len);
     if (n < 0) {
       if (errno == EINTR) {
-        pr_warning("magica: kallsyms extend interrupted at +%zu\n", got);
-        break;
+        continue;
       }
-      break;
+      return -1;
     }
     if (n == 0) {
-      /* EOF: file is fully cached */
-      close(g_kallsyms_fd);
-      g_kallsyms_fd = -1;
-      break;
-    }
-    got += (size_t)n;
-  }
-  alarm(0);
-  sigaction(SIGALRM, &sa_old, NULL);
-  if (got > 0) {
-    g_kallsyms_cache_len += got;
-    /* realloc moved the cache — the symbol index points into it */
-    free(g_syms);
-    g_syms = NULL;
-    g_syms_cnt = 0;
-    return 0;
-  }
-  return -1;
-}
-
-/* (struct ksym / g_syms declared near g_kallsyms_cache above) */
-
-/* line terminator: accept both '\n' (fresh cache) and '\0' (names we
- * NUL-terminated in-place on a previous index build) */
-static const char *magica_ksyms_line_end(const char *p, const char *end) {
-  while (p < end && *p != '\n' && *p != '\0') {
-    p++;
-  }
-  return (p < end) ? p : NULL;
-}
-
-static int magica_ksyms_cmp(const void *a, const void *b) {
-  return strcmp(((const struct ksym *)a)->name,
-                ((const struct ksym *)b)->name);
-}
-
-static void magica_ksyms_index(void) {
-  if (g_syms || !g_kallsyms_cache) {
-    return;
-  }
-  const char *p = g_kallsyms_cache;
-  const char *end = g_kallsyms_cache + g_kallsyms_cache_len;
-  size_t cnt = 0;
-  while (p < end) {
-    const char *nl = magica_ksyms_line_end(p, end);
-    if (!nl) {
-      break;
-    }
-    cnt++;
-    p = nl + 1;
-  }
-  if (cnt == 0) {
-    return;
-  }
-  g_syms = malloc(cnt * sizeof(struct ksym));
-  if (!g_syms) {
-    return;
-  }
-  char *cache = g_kallsyms_cache;
-  p = cache;
-  size_t i = 0;
-  while (p < end && i < cnt) {
-    const char *nl = magica_ksyms_line_end(p, end);
-    if (!nl) {
-      break;
-    }
-    const char *nm_start = nl;
-    while (nm_start > p && nm_start[-1] != ' ') {
-      nm_start--;
-    }
-    g_syms[i].name = (char *)nm_start;
-    g_syms[i].addr = strtoull(p, NULL, 16);
-    /* NUL-terminate the name IN PLACE so strcmp/qsort/bsearch work and
-     * the O(n) linear scans with strncmp become O(log n) binary search.
-     * run113: 200 UNDEF x 50920 entries starved for >100s under the
-     * post-adbd-kill load storm; sorted bsearch is ~1500x fewer compares. */
-    cache[nl - cache] = '\0';
-    i++;
-    p = nl + 1;
-  }
-  g_syms_cnt = i;
-  qsort(g_syms, g_syms_cnt, sizeof(struct ksym), magica_ksyms_cmp);
-  pr_info("magica: kallsyms indexed %zu symbols (sorted)\n", g_syms_cnt);
-  fsync(STDERR_FILENO);
-}
-
-static int magica_kallsyms_lookup_cached(const char *name, uint64_t *addr) {
-  if (magica_kallsyms_cache_load() != 0) {
-    return -1;
-  }
-  magica_ksyms_index();
-  if (!g_syms) {
-    return -1;
-  }
-  /* binary search over the sorted, NUL-terminated index */
-  size_t lo = 0;
-  size_t hi = g_syms_cnt;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    int c = strcmp(g_syms[mid].name, name);
-    if (c == 0) {
-      *addr = g_syms[mid].addr;
+      if (r->len > 0) {
+        *out = r->buf;
+        *out_len = r->len;
+        r->len = 0;
+        return 1;
+      }
       return 0;
     }
-    if (c < 0) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
+    r->len += (size_t)n;
   }
-  return -1;
 }
 
-static int magica_kallsyms_lookup(const char *name, uint64_t *addr) {
-  return magica_kallsyms_lookup_cached(name, addr);
-}
+/* Parse "<addr> <type> <name>". Returns 1 for a kernel symbol, 0 when the
+ * line is malformed or carries a 4th field — a module symbol, exactly where
+ * upstream's map_while stops. Strips a trailing "$..."/".llvm." suffix from
+ * the name (upstream find("$").or_else(|| find(".llvm."))). */
+static int magica_parse_kallsym_line(const char *line, size_t line_len,
+                                     uint64_t *addr, char *name,
+                                     size_t name_cap) {
+  const char *p = line;
+  const char *end = line + line_len;
+  const char *f;
+  size_t flen;
+  size_t cut;
+  char hex[33];
+  char *hex_end = NULL;
 
-/*
- * Android ships kptr_restrict=2: even root reads kallsyms addresses as 0.
- * ksuinit lowers it to 1 (root-only addresses) around the symbol walk.
- * We have real root at this point, so write the sysctl directly; restore
- * the previous value afterwards.
- */
-static int magica_kptr_restrict_lower(void) {
-  char buf[16] = {0};
-  int saved = 2;
-  int fd = open("/proc/sys/kernel/kptr_restrict", O_RDONLY | O_CLOEXEC);
-  if (fd >= 0) {
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n > 0) {
-      saved = atoi(buf);
+  while (p < end && (*p == ' ' || *p == '\t')) {
+    p++;
+  }
+  f = p;
+  while (p < end && *p != ' ' && *p != '\t') {
+    p++;
+  }
+  flen = (size_t)(p - f);
+  if (flen == 0 || flen >= sizeof(hex)) {
+    return 0;
+  }
+  memcpy(hex, f, flen);
+  hex[flen] = '\0';
+  unsigned long long parsed = strtoull(hex, &hex_end, 16);
+  if (hex_end == hex || *hex_end != '\0') {
+    return 0;
+  }
+  /* type field (ignored) */
+  while (p < end && (*p == ' ' || *p == '\t')) {
+    p++;
+  }
+  f = p;
+  while (p < end && *p != ' ' && *p != '\t') {
+    p++;
+  }
+  if (p == f) {
+    return 0;
+  }
+  /* name field */
+  while (p < end && (*p == ' ' || *p == '\t')) {
+    p++;
+  }
+  f = p;
+  while (p < end && *p != ' ' && *p != '\t') {
+    p++;
+  }
+  flen = (size_t)(p - f);
+  if (flen == 0 || flen >= name_cap) {
+    return 0;
+  }
+  /* a 4th field means a module symbol: stop the walk */
+  while (p < end && (*p == ' ' || *p == '\t')) {
+    p++;
+  }
+  if (p != end) {
+    return 0;
+  }
+  cut = flen;
+  for (size_t i = 0; i < flen; i++) {
+    if (f[i] == '$') {
+      cut = i;
+      break;
     }
   }
-  int w = open("/proc/sys/kernel/kptr_restrict", O_WRONLY | O_CLOEXEC);
-  if (w >= 0) {
-    ssize_t n = write(w, "1\n", 2);
-    close(w);
-    if (n == 2) {
-      pr_info("magica: kptr_restrict %d -> 1 (kallsyms addresses visible)\n",
-              saved);
+  if (cut == flen) {
+    for (size_t i = 0; i + 6 <= flen; i++) {
+      if (memcmp(f + i, ".llvm.", 6) == 0) {
+        cut = i;
+        break;
+      }
+    }
+  }
+  memcpy(name, f, cut);
+  name[cut] = '\0';
+  *addr = (uint64_t)parsed;
+  return 1;
+}
+
+/* Callback returns 0 to stop the walk (all outstanding symbols resolved),
+ * non-zero to keep going — mirrors for_each_kernel_symbols' Result<bool>. */
+typedef int (*magica_ksym_cb)(void *ctx, const char *name, uint64_t addr);
+
+static int magica_for_each_kernel_symbols(magica_ksym_cb cb, void *ctx) {
+  struct magica_kptr_guard kptr;
+  struct magica_line_stream stream;
+  unsigned long long lines = 0;
+  int rc = 0;
+
+  if (magica_kptr_restrict_lower(&kptr) != 0) {
+    pr_warning("magica: cannot lower kptr_restrict\n");
+    fsync(STDERR_FILENO);
+    return -1;
+  }
+  int fd = open(MAGICA_KALLSYMS_PATH, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    pr_warning("magica: cannot open %s errno=%d\n", MAGICA_KALLSYMS_PATH,
+               errno);
+    fsync(STDERR_FILENO);
+    magica_kptr_restrict_restore(&kptr);
+    return -1;
+  }
+  stream.fd = fd;
+  stream.len = 0;
+  stream.consumed = 0;
+  for (;;) {
+    char *line = NULL;
+    size_t line_len = 0;
+    int got = magica_stream_next_line(&stream, &line, &line_len);
+    if (got <= 0) {
+      rc = got;
+      break;
+    }
+    if (++lines > (unsigned long long)MAGICA_KALLSYMS_MAX_LINES) {
+      pr_warning("magica: kallsyms walk hit %u-line guard\n",
+                 (unsigned)MAGICA_KALLSYMS_MAX_LINES);
       fsync(STDERR_FILENO);
-      return saved;
+      break;
+    }
+    uint64_t addr = 0;
+    char name[256];
+    if (!magica_parse_kallsym_line(line, line_len, &addr, name,
+                                   sizeof(name))) {
+      break; /* module symbol or malformed line: upstream stops here */
+    }
+    if (!cb(ctx, name, addr)) {
+      break; /* all outstanding symbols resolved */
     }
   }
-  return -1;
-}
-
-/* restore the pre-exploit kptr_restrict — run114 left it at 1 for the
- * rest of the boot (visible to any root reader; ColorOS tamper surface).
- * Call as soon as the kallsyms-dependent stage is done. */
-static void magica_kptr_restrict_restore(int saved) {
-  if (saved < 0) {
-    return; /* never lowered */
-  }
-  char cur[16] = {0};
-  int fd = open("/proc/sys/kernel/kptr_restrict", O_RDONLY | O_CLOEXEC);
-  if (fd >= 0) {
-    ssize_t n = read(fd, cur, sizeof(cur) - 1);
-    close(fd);
-    if (n > 0 && atoi(cur) == saved) {
-      return; /* already back */
-    }
-  }
-  char val[8];
-  int len = snprintf(val, sizeof(val), "%d\n", saved);
-  int w = open("/proc/sys/kernel/kptr_restrict", O_WRONLY | O_CLOEXEC);
-  if (w >= 0) {
-    ssize_t n = write(w, val, (size_t)len);
-    close(w);
-    if (n == (ssize_t)len) {
-      pr_info("magica: kptr_restrict restored to %d\n", saved);
-      fsync(STDERR_FILENO);
-    }
-  }
+  close(fd);
+  magica_kptr_restrict_restore(&kptr);
+  return rc < 0 ? -1 : 0;
 }
 
 /* the .ko blob on /data/local/tmp is a tamper-detection surface (file
@@ -769,6 +720,26 @@ static void magica_unlink_module(const char *path) {
     pr_info("magica: module file removed (%s)\n", path);
     fsync(STDERR_FILENO);
   }
+}
+
+/* Overflow-checked addition/multiplication, mirroring upstream's
+ * checked_add. A malformed module (the .ko is a tamper surface on
+ * /data/local/tmp) must be rejected, never allowed to wrap size_t into a
+ * huge memset/memcpy. Returns 1 on overflow. */
+static int magica_add_overflow(size_t a, size_t b, size_t *out) {
+  if (a > (size_t)-1 - b) {
+    return 1;
+  }
+  *out = a + b;
+  return 0;
+}
+
+static int magica_mul_overflow(size_t a, size_t b, size_t *out) {
+  if (a != 0 && b > (size_t)-1 / a) {
+    return 1;
+  }
+  *out = a * b;
+  return 0;
 }
 
 static uint64_t magica_elf_word(const unsigned char *p, int le) {
@@ -797,6 +768,59 @@ static void magica_elf_write_word(unsigned char *p, uint64_t v, int le) {
   }
 }
 
+/* One outstanding SHN_UNDEF relocation site: patch st_shndx@+6 and
+ * st_value@+8 (Elf64_Sym) once its name shows up in kallsyms. */
+struct magica_undef {
+  size_t off;
+  uint32_t st_name;
+  int resolved;
+};
+
+struct magica_resolve_ctx {
+  unsigned char *buf;
+  int le;
+  size_t sym_off;
+  size_t str_off;
+  size_t str_size;
+  struct magica_undef *undef;
+  size_t cnt;
+  size_t remaining;
+  int resolved;
+};
+
+/* for_each_kernel_symbols callback: relocate every site whose name matches
+ * (upstream unresolved_symbols.remove), return 0 once all are resolved so
+ * the kallsyms walk can stop early. */
+static int magica_resolve_cb(void *ctx, const char *name, uint64_t addr) {
+  struct magica_resolve_ctx *c = ctx;
+  for (size_t i = 0; i < c->cnt; i++) {
+    struct magica_undef *u = &c->undef[i];
+    if (u->resolved || u->st_name >= c->str_size) {
+      continue;
+    }
+    const char *sym = (const char *)(c->buf + c->str_off + u->st_name);
+    if (strcmp(sym, name) != 0) {
+      continue;
+    }
+    /* st_shndx@+6 and st_value@+8, both in the module's endianness
+     * (upstream pwrite_with(ctx) writes the whole Elf64_Sym). */
+    if (c->le) {
+      c->buf[c->sym_off + u->off + 6] = (unsigned char)(SHN_ABS & 0xff);
+      c->buf[c->sym_off + u->off + 7] = (unsigned char)((SHN_ABS >> 8) & 0xff);
+    } else {
+      c->buf[c->sym_off + u->off + 6] = (unsigned char)((SHN_ABS >> 8) & 0xff);
+      c->buf[c->sym_off + u->off + 7] = (unsigned char)(SHN_ABS & 0xff);
+    }
+    magica_elf_write_word(c->buf + c->sym_off + u->off + 8, addr, c->le);
+    u->resolved = 1;
+    c->resolved++;
+    if (--c->remaining == 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 /*
  * ksuinit vermagic repair: init_module failed (usually ENOEXEC because
  * the ko was built for a different sublevel). The kernel logs
@@ -805,62 +829,126 @@ static void magica_elf_write_word(unsigned char *p, uint64_t v, int le) {
  * the .modinfo section header's sh_offset/sh_size. Retry init_module.
  */
 
-static int magica_kmsg_read(char *out, size_t out_len) {
-  int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
-  if (fd < 0) {
+/* ksuinit::open_kmsg_at_end — try /dev/kmsg then /kmsg; open read+NONBLOCK
+ * and seek to the END so a later read only returns records written after
+ * this point. Returns the fd, or -1. */
+static int magica_open_kmsg_at_end(void) {
+  const char *paths[] = {"/dev/kmsg", "/kmsg", NULL};
+  int fd = -1;
+  for (int i = 0; paths[i]; i++) {
+    fd = open(paths[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+      continue;
+    }
+    if (lseek(fd, 0, SEEK_END) == (off_t)-1) {
+      pr_warning("magica: cannot seek %s to end errno=%d\n", paths[i], errno);
+      fsync(STDERR_FILENO);
+      close(fd);
+      fd = -1;
+      continue;
+    }
+    pr_info("magica: reading kernel log from %s\n", paths[i]);
+    fsync(STDERR_FILENO);
+    return fd;
+  }
+  return -1;
+}
+
+/* ksuinit::read_new_kmsg — drain records written since open-at-end, adding
+ * a '\n' after each 8192-byte record so extract scans them as lines. Stops
+ * on 0 bytes (EOF) or EAGAIN/EWOULDBLOCK (O_NONBLOCK, no more records). */
+static int magica_kmsg_read(int fd, char *out, size_t out_len) {
+  char buf[8192];
+  size_t off = 0;
+  if (out_len == 0) {
     return -1;
   }
-  /* AUDIT BUG-1: the old sliding-window math underflowed size_t when
-   * c < out_len-1 (memmove with a near-SIZE_MAX offset). Rewrite with
-   * explicit drop accounting; keep the newest bytes in the window. */
-  size_t off = 0;
-  char buf[8192];
-  ssize_t n;
-  while ((n = read(fd, buf, sizeof(buf))) > 0) {
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n == 0) {
+      break;
+    }
+    if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        break;
+      }
+      return -1;
+    }
     size_t c = (size_t)n;
-    size_t cap = out_len - 1; /* reserve one byte for NUL */
-    if (c >= cap) {
-      /* chunk alone fills the window: keep only its tail */
-      memcpy(out, buf + (c - cap), cap);
-      off = cap;
-    } else if (off + c > cap) {
-      /* drop the oldest bytes to make room */
-      size_t drop = off + c - cap;
-      memmove(out, out + drop, off - drop);
-      off -= drop;
-      memcpy(out + off, buf, c);
-      off += c;
+    if (c > out_len - 1 - off) {
+      /* cap reached: keep the NEWEST bytes. The vermagic record we are
+       * hunting was emitted by the init_module that just failed, i.e. it
+       * is the most recent log line — dropping it (as a naive tail-fill
+       * would) silently defeats the whole repair path. Slide the window:
+       * discard the oldest bytes to make room for this chunk. */
+      size_t cap = out_len - 1;
+      if (c >= cap) {
+        memcpy(out, buf + (c - cap), cap);
+        off = cap;
+      } else {
+        size_t drop = off + c - cap;
+        memmove(out, out + drop, off - drop);
+        off -= drop;
+        memcpy(out + off, buf, c);
+        off += c;
+      }
     } else {
       memcpy(out + off, buf, c);
       off += c;
     }
+    if (off < out_len - 1) {
+      out[off++] = '\n';
+    }
   }
   out[off] = '\0';
-  close(fd);
   return 0;
 }
 
+/* ksuinit::extract_required_vermagic — scan records NEWEST first
+ * (lines().rev()), split each on the first ';' (kmsg record header
+ * "<pri>,<seq>,<ts>,-;MESSAGE"), then return the first
+ * "version magic 'X' should be 'Y'" match's Y. */
 static int magica_extract_vermagic(const char *kmsg, char *out,
                                    size_t out_len) {
   const char *prefix = "version magic '";
   const char *sep = "' should be '";
-  const char *p = kmsg;
-  int found = 0;
-  while ((p = strstr(p, prefix)) != NULL) {
-    const char *a = p + strlen(prefix);
-    const char *s = strstr(a, sep);
-    if (s) {
-      const char *b = s + strlen(sep);
-      const char *end = strchr(b, '\'');
-      if (end && (size_t)(end - b) > 0 && (size_t)(end - b) < out_len) {
-        memcpy(out, b, (size_t)(end - b));
-        out[end - b] = '\0';
-        found = 1;
+  size_t prefix_len = strlen(prefix);
+  size_t sep_len = strlen(sep);
+  const char *end = kmsg + strlen(kmsg);
+  const char *rec_end = end;
+
+  while (rec_end > kmsg) {
+    /* find the start of the record preceding rec_end */
+    const char *rec_start = rec_end;
+    while (rec_start > kmsg && rec_start[-1] != '\n') {
+      rec_start--;
+    }
+    const char *message = rec_start;
+    const char *semi = memchr(message, ';', (size_t)(rec_end - message));
+    if (semi) {
+      message = semi + 1;
+    }
+    const char *p = strstr(message, prefix);
+    if (p && p < rec_end) {
+      const char *a = p + prefix_len;
+      const char *s = (a < rec_end) ? strstr(a, sep) : NULL;
+      if (s && s + sep_len <= rec_end) {
+        const char *b = s + sep_len;
+        const char *q = memchr(b, '\'', (size_t)(rec_end - b));
+        if (q && q > b && (size_t)(q - b) < out_len) {
+          memcpy(out, b, (size_t)(q - b));
+          out[q - b] = '\0';
+          return 0;
+        }
       }
     }
-    p = a;
+    /* step before the trailing '\n' that fed rec_start */
+    if (rec_start == kmsg) {
+      break;
+    }
+    rec_end = rec_start - 1;
   }
-  return found ? 0 : -1;
+  return -1;
 }
 
 static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
@@ -875,8 +963,15 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
   size_t shentsz = (size_t)eh->e_shentsize;
   size_t shnum = (size_t)eh->e_shnum;
   size_t shstrndx = (size_t)eh->e_shstrndx;
+  size_t sectab_len = 0;
+  size_t shstr_ent = 0;
   if (!shoff || !shentsz || shnum == 0 || shstrndx >= shnum ||
-      shoff + shnum * shentsz > len) {
+      magica_mul_overflow(shentsz, shnum, &sectab_len) ||
+      magica_add_overflow(shoff, sectab_len, &sectab_len) ||
+      sectab_len > len ||
+      magica_mul_overflow(shentsz, shstrndx, &shstr_ent) ||
+      magica_add_overflow(shoff, shstr_ent, &shstr_ent) ||
+      magica_add_overflow(shstr_ent, 0x40, &shstr_ent) || shstr_ent > len) {
     return -1;
   }
 
@@ -884,6 +979,11 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
   const unsigned char *shstr_sh = buf + shoff + shstrndx * shentsz;
   size_t shstr_off = (size_t)magica_elf_word(shstr_sh + 0x18, le);
   size_t shstr_size = (size_t)magica_elf_word(shstr_sh + 0x20, le);
+  size_t shstr_end = 0;
+  if (magica_add_overflow(shstr_off, shstr_size, &shstr_end) ||
+      shstr_end > len) {
+    return -1;
+  }
 
   /* find .modinfo section header */
   size_t modinfo_idx = (size_t)-1;
@@ -906,7 +1006,10 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
       break;
     }
   }
-  if (modinfo_idx == (size_t)-1 || modinfo_off + modinfo_size > len) {
+  size_t modinfo_end = 0;
+  if (modinfo_idx == (size_t)-1 ||
+      magica_add_overflow(modinfo_off, modinfo_size, &modinfo_end) ||
+      modinfo_end > len) {
     return -1;
   }
 
@@ -921,35 +1024,52 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
    * computed new_len without it and the write loop then overflowed the
    * buffer by repl_len+1 bytes. */
   size_t repl_len = strlen(replacement);
-  int has_vermagic = 0;
+  int replaced = 0;
   while (old_scan < old_end) {
     size_t entry_len = strnlen((char *)buf + old_scan, old_end - old_scan);
     if (entry_len > 0) {
       if (strncmp((char *)buf + old_scan, "vermagic=", 9) == 0) {
-        has_vermagic = 1;
-        new_len += repl_len + 1;
+        /* replace the FIRST vermagic= entry; drop any later duplicates
+         * (ksuinit: `if !replaced { .. replaced = true }` else skip). */
+        if (!replaced) {
+          new_len += repl_len + 1;
+          replaced = 1;
+        }
       } else {
         new_len += entry_len + 1;
       }
     }
     old_scan += entry_len + 1;
   }
-  if (!has_vermagic) {
+  if (!replaced) {
     new_len += repl_len + 1;
   }
   if (new_len == 0) {
     new_len = repl_len + 1;
   }
 
-  /* align append offset */
-  size_t append_off = len;
-  size_t align = modinfo_align;
-  if (align > 1 && (append_off % align) != 0) {
-    append_off += align - (append_off % align);
+  /* align_up(buffer.len(), sh_addralign) — ksuinit::align_up: clamp to >=1,
+   * require a power of two, round up (append at an aligned offset). */
+  size_t align = modinfo_align < 1 ? 1 : modinfo_align;
+  if ((align & (align - 1)) != 0) {
+    pr_warning("magica: invalid .modinfo alignment %zu\n", align);
+    fsync(STDERR_FILENO);
+    return -1;
   }
+  size_t append_off = 0;
+  if (magica_add_overflow(len, align - 1, &append_off)) {
+    pr_warning("magica: .modinfo align overflow\n");
+    fsync(STDERR_FILENO);
+    return -1;
+  }
+  append_off &= ~(align - 1);
 
   /* grow buffer */
-  unsigned char *nbuf = realloc(buf, append_off + new_len);
+  size_t new_total = 0;
+  if (magica_add_overflow(append_off, new_len, &new_total)) {
+    return -1;
+  }
+  unsigned char *nbuf = realloc(buf, new_total);
   if (!nbuf) {
     return -1;
   }
@@ -959,13 +1079,17 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
   /* write new modinfo content */
   size_t wp = append_off;
   old_scan = modinfo_off;
+  replaced = 0;
   while (old_scan < old_end) {
     size_t entry_len = strnlen((char *)buf + old_scan, old_end - old_scan);
     if (entry_len > 0) {
       if (strncmp((char *)buf + old_scan, "vermagic=", 9) == 0) {
-        memcpy(buf + wp, replacement, repl_len);
-        wp += repl_len;
-        buf[wp++] = '\0';
+        if (!replaced) {
+          memcpy(buf + wp, replacement, repl_len);
+          wp += repl_len;
+          buf[wp++] = '\0';
+          replaced = 1;
+        }
       } else {
         memcpy(buf + wp, buf + old_scan, entry_len);
         wp += entry_len;
@@ -974,7 +1098,7 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
     }
     old_scan += entry_len + 1;
   }
-  if (!has_vermagic) {
+  if (!replaced) {
     /* .modinfo had no vermagic= entry — append the replacement */
     memcpy(buf + wp, replacement, repl_len);
     wp += repl_len;
@@ -987,7 +1111,7 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
   magica_elf_write_word(modinfo_sh + 0x20, new_len, le);
 
   *bufp = buf;
-  *lenp = append_off + new_len;
+  *lenp = new_total;
   return 0;
 }
 
@@ -1021,7 +1145,11 @@ int magica_load_module(const char *path, const char *params) {
   /* locate .symtab and its string table */
   size_t sym_off = 0, sym_size = 0, sym_entsize = 0;
   size_t str_off = 0, str_size = 0;
-  if (shnum > 0 && shoff + shnum * shentsz <= len) {
+  size_t sectab_len = 0;
+  if (shnum > 0 && shentsz != 0 &&
+      !magica_mul_overflow(shentsz, shnum, &sectab_len) &&
+      !magica_add_overflow(shoff, sectab_len, &sectab_len) &&
+      sectab_len <= len) {
     /* first find section header string table */
     size_t shstr_off = 0, shstr_size = 0;
     if (shstrndx < shnum) {
@@ -1055,147 +1183,146 @@ int magica_load_module(const char *path, const char *params) {
 
   if (!sym_off || sym_size < sizeof(Elf64_Sym)) {
     pr_warning("magica: no .symtab in %s (size=%zu)\n", path, sym_size);
+    sym_off = 0;
   }
-
-  /* lower kptr_restrict so kallsyms shows real addresses (root needed);
-   * every exit path below must magica_kptr_restrict_restore(saved_kptr)
-   * — run114 left it at 1 until reboot (tamper surface). */
-  int saved_kptr = magica_kptr_restrict_lower();
-  pr_info("magica: loading kallsyms cache...\n");
-  fsync(STDERR_FILENO);
-  if (magica_kallsyms_cache_load() != 0) {
-    pr_warning("magica: kallsyms cache load failed\n");
-    fsync(STDERR_FILENO);
-    free(buf);
-    magica_kptr_restrict_restore(saved_kptr);
-    return 0;
-  }
-  pr_info("magica: kallsyms cache loaded %zu bytes; resolving...\n",
-          g_kallsyms_cache_len);
-  fsync(STDERR_FILENO);
-
-  /* resolve undefined symbols. AUDIT BUG-3: the old loop called extend()
-   * once per missing symbol (N extends + full reindex after each, and a
-   * "cache full" warning per symbol once at MAX). Two passes instead:
-   * resolve what the 2MB cache has, collect the misses, then extend in a
-   * controlled loop and retry only the missing set. */
-  int resolved = 0, unresolved = 0;
-  size_t missing_offs[768];
-  size_t missing_cnt = 0;
-  for (size_t off = 0; sym_off && off + sizeof(Elf64_Sym) <= sym_size;
-       off += sym_entsize) {
-    const unsigned char *s = buf + sym_off + off;
-    uint32_t st_name = (uint32_t)magica_elf_word(s, le);
-    uint16_t st_shndx = (uint16_t)magica_elf_word(s + 6, le);
-    if (st_shndx != SHN_UNDEF || st_name == 0) {
-      continue;
-    }
-    if (st_name >= str_size) {
-      continue;
-    }
-    const char *name = (const char *)(buf + str_off + st_name);
-    uint64_t addr = 0;
-    if (magica_kallsyms_lookup(name, &addr) == 0 && addr != 0) {
-      buf[sym_off + off + 6] = (unsigned char)(SHN_ABS & 0xff);
-      buf[sym_off + off + 7] = (unsigned char)((SHN_ABS >> 8) & 0xff);
-      magica_elf_write_word(buf + sym_off + off + 8, addr, le);
-      resolved++;
-    } else if (missing_cnt < sizeof(missing_offs) / sizeof(missing_offs[0])) {
-      missing_offs[missing_cnt++] = off;
-    } else {
-      unresolved++;
+  /* reject a .symtab/.strtab that reaches past the mapped buffer */
+  {
+    size_t sym_end = 0, str_end = 0;
+    if ((sym_off && (magica_add_overflow(sym_off, sym_size, &sym_end) ||
+                     sym_end > len)) ||
+        (str_off && (magica_add_overflow(str_off, str_size, &str_end) ||
+                     str_end > len))) {
+      pr_warning("magica: .symtab/.strtab out of range in %s\n", path);
+      fsync(STDERR_FILENO);
+      free(buf);
+      return 0;
     }
   }
 
-  /* extend the cache and retry the missing set until found / EOF / MAX */
-  while (missing_cnt > 0) {
-    pr_info("magica: %zu symbols beyond cache; extending...\n", missing_cnt);
-    fsync(STDERR_FILENO);
-    if (magica_kallsyms_cache_extend() != 0) {
-      break; /* EOF, cache max, or read interrupted */
-    }
-    size_t remaining = 0;
-    for (size_t i = 0; i < missing_cnt; i++) {
-      size_t off = missing_offs[i];
+  /* Collect every SHN_UNDEF symbol (name still reachable in .strtab), then
+   * stream /proc/kallsyms once and relocate each match — ksuinit
+   * load_module's unresolved_symbols + for_each_kernel_symbols. The kptr
+   * guard is scoped to the walk (dropped on every path inside it). */
+  size_t nsyms = (sym_off && sym_entsize) ? sym_size / sym_entsize : 0;
+  struct magica_undef *undef =
+      nsyms > 0 ? calloc(nsyms, sizeof(*undef)) : NULL;
+  size_t undef_cnt = 0;
+  if (undef) {
+    for (size_t i = 1; i < nsyms; i++) {
+      size_t off = i * sym_entsize;
+      if (off + sizeof(Elf64_Sym) > sym_size) {
+        break;
+      }
       const unsigned char *s = buf + sym_off + off;
       uint32_t st_name = (uint32_t)magica_elf_word(s, le);
-      const char *name = (const char *)(buf + str_off + st_name);
-      uint64_t addr = 0;
-      if (magica_kallsyms_lookup(name, &addr) == 0 && addr != 0) {
-        buf[sym_off + off + 6] = (unsigned char)(SHN_ABS & 0xff);
-        buf[sym_off + off + 7] = (unsigned char)((SHN_ABS >> 8) & 0xff);
-        magica_elf_write_word(buf + sym_off + off + 8, addr, le);
-        resolved++;
-      } else {
-        missing_offs[remaining++] = off;
+      uint16_t st_shndx = (uint16_t)magica_elf_word(s + 6, le);
+      if (st_shndx != SHN_UNDEF || st_name == 0 || st_name >= str_size) {
+        continue;
       }
+      undef[undef_cnt].off = off;
+      undef[undef_cnt].st_name = st_name;
+      undef[undef_cnt].resolved = 0;
+      undef_cnt++;
     }
-    missing_cnt = remaining;
   }
-  unresolved += (int)missing_cnt;
-  if (missing_cnt > 0) {
-    pr_warning("magica: %zu symbols unresolved after cache max\n",
-               missing_cnt);
+
+  struct magica_resolve_ctx rctx = {
+      .buf = buf,
+      .le = le,
+      .sym_off = sym_off,
+      .str_off = str_off,
+      .str_size = str_size,
+      .undef = undef,
+      .cnt = undef_cnt,
+      .remaining = undef_cnt,
+      .resolved = 0,
+  };
+  if (undef_cnt > 0) {
+    pr_info("magica: resolving %zu undefined symbols via kallsyms...\n",
+            undef_cnt);
     fsync(STDERR_FILENO);
+    if (magica_for_each_kernel_symbols(magica_resolve_cb, &rctx) != 0) {
+      pr_warning("magica: kallsyms walk failed; continuing with what resolved\n");
+      fsync(STDERR_FILENO);
+    }
   }
+  for (size_t i = 0; undef && i < undef_cnt; i++) {
+    if (!undef[i].resolved) {
+      pr_warning("magica: cannot find symbol: %s\n",
+                 (const char *)(buf + str_off + undef[i].st_name));
+    }
+  }
+  int resolved = rctx.resolved;
+  int unresolved = (int)(undef_cnt - (size_t)rctx.resolved);
+  fsync(STDERR_FILENO);
+  free(undef);
   pr_info("magica: relocated %d/%d undefined symbols\n", resolved,
           resolved + unresolved);
   fsync(STDERR_FILENO);
 
+  /* Open /dev/kmsg at its END before loading so the post-failure read only
+   * returns records this init_module writes (ksuinit::load_module). */
+  int kmsg_fd = magica_open_kmsg_at_end();
+  if (kmsg_fd < 0) {
+    pr_warning("magica: cannot prepare kmsg fallback errno=%d\n", errno);
+    fsync(STDERR_FILENO);
+  }
+
   /* init_module */
   int ret = syscall(SYS_init_module, buf, len, params ? params : "");
   if (ret == 0) {
+    if (kmsg_fd >= 0) {
+      close(kmsg_fd);
+    }
     pr_info("magica: init_module ok %s\n", path);
     fsync(STDERR_FILENO);
     free(buf);
-    magica_kptr_restrict_restore(saved_kptr);
     magica_unlink_module(path);
     return 1;
   }
   int saved_errno = errno;
-  pr_warning("magica: init_module failed errno=%d (%s); attempting vermagic "
-             "repair\n",
-             saved_errno, strerror(saved_errno));
-  fsync(STDERR_FILENO);
 
-  /* vermagic repair: read required magic from /dev/kmsg, rewrite .modinfo */
-  {
-    char kmsg[65536];
-    char required[256];
-    if (magica_kmsg_read(kmsg, sizeof(kmsg)) != 0 ||
-        magica_extract_vermagic(kmsg, required, sizeof(required)) != 0) {
-      pr_warning("magica: cannot extract required vermagic from kmsg\n");
-      fsync(STDERR_FILENO);
-      free(buf);
-      magica_kptr_restrict_restore(saved_kptr);
-      return 0;
+  /* vermagic repair: read the NEW kmsg records, reverse-scan for the
+   * required magic; if none, report the failure and its logs verbatim. */
+  char kmsg[65536];
+  kmsg[0] = '\0';
+  if (kmsg_fd >= 0) {
+    if (magica_kmsg_read(kmsg_fd, kmsg, sizeof(kmsg)) != 0) {
+      kmsg[0] = '\0';
     }
-    pr_info("magica: kernel requires vermagic '%s'; replacing and retrying\n",
-            required);
-    fsync(STDERR_FILENO);
-    if (magica_replace_vermagic(&buf, &len, required, le) != 0) {
-      pr_warning("magica: vermagic replacement failed\n");
-      fsync(STDERR_FILENO);
-      free(buf);
-      magica_kptr_restrict_restore(saved_kptr);
-      return 0;
-    }
-    ret = syscall(SYS_init_module, buf, len, params ? params : "");
-    if (ret == 0) {
-      pr_info("magica: init_module ok after vermagic repair %s\n", path);
-      fsync(STDERR_FILENO);
-      free(buf);
-      magica_kptr_restrict_restore(saved_kptr);
-      magica_unlink_module(path);
-      return 1;
-    }
-    pr_warning("magica: init_module still failed errno=%d (%s)\n", errno,
-               strerror(errno));
-    fsync(STDERR_FILENO);
+    close(kmsg_fd);
   }
-
+  char required[256];
+  if (magica_extract_vermagic(kmsg, required, sizeof(required)) != 0) {
+    pr_warning("magica: init_module failed errno=%d (%s); no vermagic "
+               "mismatch; kernel log:\n%s\n",
+               saved_errno, strerror(saved_errno), kmsg);
+    fsync(STDERR_FILENO);
+    free(buf);
+    return 0;
+  }
+  pr_warning("magica: kernel requires vermagic '%s'; replacing and retrying\n",
+             required);
+  fsync(STDERR_FILENO);
+  if (magica_replace_vermagic(&buf, &len, required, le) != 0) {
+    pr_warning("magica: vermagic replacement failed\n");
+    fsync(STDERR_FILENO);
+    free(buf);
+    return 0;
+  }
+  /* retry init_module ONCE */
+  ret = syscall(SYS_init_module, buf, len, params ? params : "");
+  if (ret == 0) {
+    pr_info("magica: init_module ok after vermagic repair %s\n", path);
+    fsync(STDERR_FILENO);
+    free(buf);
+    magica_unlink_module(path);
+    return 1;
+  }
+  pr_warning("magica: init_module still failed errno=%d (%s)\n", errno,
+             strerror(errno));
+  fsync(STDERR_FILENO);
   free(buf);
-  magica_kptr_restrict_restore(saved_kptr);
   return 0;
 }
 
@@ -1296,52 +1423,65 @@ int magica_soft_reboot(void) {
  * persistent ksud daemon. The daemon survives the framework restart and
  * is what a.so relies on so the zygote kill does not hard reboot.
  *
- *   execl(path, "ksud", "late-load", "--package-name", pkg, "--allow-shell")
+ *   execl(path, "ksud", "late-load", "--kmi", kmi, "--package-name", pkg,
+ *         "--allow-shell")
  */
 
-/* kernelsu_probe_loaded(): KSU loaded if a "[ksu_driver]" fd exists in
- * /proc/self/fd, else the KSU-module-hooked syscall 142 (0x8e) with magic
- * 0xdeadbeef/0xcafebabe returns a driver fd; ioctl 0x80104b02 queries the
- * version. Returns 1 if the module is live. */
-static int magica_ksu_probe_loaded(void) {
+/* ksuinit::has_kernelsu_legacy — prctl magic 0xDEADBEEF, CMD_GET_VERSION=2,
+ * out param is the version; loaded iff version != 0. */
+static int magica_ksu_probe_loaded_legacy(void) {
+  uint32_t version = 0;
+  const int CMD_GET_VERSION = 2;
+  (void)syscall(SYS_prctl, 0xDEADBEEF, CMD_GET_VERSION, &version, 0, 0);
+  pr_info("magica: KernelSU version (legacy): %u\n", version);
+  return version != 0;
+}
+
+/* ksuinit::has_kernelsu_v2 — reboot syscall with magic2 returns a driver
+ * fd in *fd; ioctl KSU_IOCTL_GET_INFO (0x80104b02), falling back to the
+ * legacy _IOC(_IOC_READ,'K',2,0) (0x80004b02) on failure; version != 0. */
+static int magica_ksu_probe_loaded_v2(void) {
+  const uint32_t KSU_INSTALL_MAGIC1 = 0xDEADBEEF;
+  const uint32_t KSU_INSTALL_MAGIC2 = 0xCAFEBABE;
+  const uint32_t KSU_IOCTL_GET_INFO = 0x80104b02;
+  const uint32_t KSU_IOCTL_GET_INFO_LEGACY = 0x80004b02;
+
+  struct ksu_get_info_cmd {
+    uint32_t version;
+    uint32_t flags;
+    uint32_t features;
+    uint32_t uapi_version;
+  } cmd;
+  struct ksu_get_info_legacy_cmd {
+    uint32_t version;
+    uint32_t flags;
+    uint32_t features;
+  } legacy_cmd;
+
   int fd = -1;
-  DIR *d = opendir("/proc/self/fd");
-  if (d) {
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-      char *end = NULL;
-      long n = strtol(de->d_name, &end, 10);
-      if (!end || *end != '\0' || n < 0 || n >= 0x80000000L) {
-        continue;
-      }
-      char link[64];
-      snprintf(link, sizeof(link), "/proc/self/fd/%ld", n);
-      char target[256];
-      ssize_t rl = readlink(link, target, sizeof(target) - 1);
-      if (rl < 0) {
-        continue;
-      }
-      target[rl] = '\0';
-      if (strstr(target, "[ksu_driver]") != NULL) {
-        fd = (int)n;
-        break;
+  (void)syscall(SYS_reboot, KSU_INSTALL_MAGIC1, KSU_INSTALL_MAGIC2,
+                (unsigned long)0, &fd);
+  uint32_t version = 0;
+  if (fd >= 0) {
+    memset(&cmd, 0, sizeof(cmd));
+    if (ioctl(fd, KSU_IOCTL_GET_INFO, &cmd) == 0) {
+      version = cmd.version;
+    } else {
+      memset(&legacy_cmd, 0, sizeof(legacy_cmd));
+      if (ioctl(fd, KSU_IOCTL_GET_INFO_LEGACY, &legacy_cmd) == 0) {
+        version = legacy_cmd.version;
       }
     }
-    closedir(d);
+    close(fd);
   }
-  if (fd < 0) {
-    int out = -1;
-    syscall(142, 0xdeadbeef, 0xcafebabe, 0, &out);
-    fd = out;
-  }
-  if (fd < 0) {
-    return 0;
-  }
-  uint64_t v = 0;
-  if (ioctl(fd, 0x80104b02, &v) != 0) {
-    ioctl(fd, 0x80004b02, &v);
-  }
-  return (int)v != 0;
+  pr_info("magica: KernelSU version (v2): %u\n", version);
+  return version != 0;
+}
+
+/* ksuinit::has_kernelsu = has_kernelsu_v2() || has_kernelsu_legacy().
+ * Returns 1 if the module is live. */
+static int magica_ksu_probe_loaded(void) {
+  return magica_ksu_probe_loaded_v2() || magica_ksu_probe_loaded_legacy();
 }
 
 /* find_libksud_recursive(): depth-limited recursive search under `dir`
@@ -1401,6 +1541,12 @@ int magica_install_kernelsu_aso(int *result) {
   if (!pkg || !pkg[0]) {
     pkg = "me.weishu.kernelsu";
   }
+  /* ksud late-load accepts --kmi <KMI> instead of auto-detecting. Pass the
+   * env override KSU_KMI, else this device's KMI. */
+  const char *kmi = getenv("KSU_KMI");
+  if (!kmi || !kmi[0]) {
+    kmi = "android15-6.6";
+  }
   char path[512];
   const char *libksud = getenv("KSU_LIBKSUD_PATH");
   if (libksud && libksud[0] && access(libksud, X_OK) == 0) {
@@ -1432,8 +1578,8 @@ int magica_install_kernelsu_aso(int *result) {
     if (gc != 0) {
       _exit(0); /* intermediate exits immediately */
     }
-    execl(path, "ksud", "late-load", "--package-name", pkg, "--allow-shell",
-          (char *)NULL);
+    execl(path, "ksud", "late-load", "--kmi", kmi, "--package-name", pkg,
+          "--allow-shell", (char *)NULL);
     _exit(127);
   } else {
     int status = 0;
