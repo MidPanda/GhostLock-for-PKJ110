@@ -1,0 +1,113 @@
+# KernelSU v3.3.2 sync (2026-12-12)
+
+What changed and how to roll back. Supersedes the v3.3.1 notes
+(`ksu-sync-v3.3.1.md`, kept for history).
+
+## Why
+
+The target device (OPPO Find X8 Ultra PKJ110) manager is the source of truth
+for which module gets loaded: `ksud late-load` loads the module **embedded in
+the manager's own `libksud.so`**, not the `.ko` sitting on `/data/local/tmp`.
+Upstream released **v3.3.2** (`32767`) on 2026-12-12, so the device manager is
+moving to `versionCode=32767` and this repo's pinned artifacts must match.
+
+## Scope
+
+| | |
+|---|---|
+| Loader | `src/magica.c` — **no change needed** (see "Why the loader is unchanged") |
+| Artifacts | LKM + `ksud` bumped to v3.3.2 (see `ksu-artifacts.md`) |
+| Docs | version references updated from v3.3.1 to v3.3.2 |
+| Source | one comment in `src/common.h` ("synced to v3.3.1" → "v3.3.2") |
+
+## Verified facts (真机 + 二进制核对)
+
+| Check | Result |
+|---|---|
+| LKM `KERNEL_SU_VERSION` | **32767** — decoded two `mov w9, #0x7fff` sites (`.text+0xf384`, `.text+0xf494`), same sites that held `#0x7fa8`/32680 in v3.3.1 |
+| LKM size / sha256 | 387560 B / `37f33047c4574ecf376757897a1abc043bc1525344c259b5b865d37c7e2accb3` |
+| ksud size / sha256 | 6976520 B / `6f8bea8ebd31517fa78b0f49855d2eec1505d4bc9891fc1e565d760a3d12833c` (matches GitHub-published digest) |
+| `ksud --version` on device | `ksud 3.3.2 (uapi: 7)` ✅ |
+| LKM vermagic | `6.6.127-4k-g46a034eca005-dirty` — **byte-identical to v3.3.1** |
+| UAPI version | `5` → **`7`** (see below) |
+
+## Why the loader is unchanged
+
+Checked against the upstream compare `v3.3.1...v3.3.2` (300 files changed):
+
+```
+userspace/ (entire tree)       : 0 files changed
+userspace/ksud/src/late_load.rs: unchanged
+userspace/ksud/src/lkm_image.rs: unchanged
+userspace/ksuinit/*            : unchanged
+```
+
+This is the same situation as v3.3.0 → v3.3.1: upstream did not touch the
+userspace load path at all in this release.
+
+The only kernel-side loader-adjacent file is `kernel/runtime/ksud_integration.c`
+(+35/-10), which adds three things:
+
+1. `ksu_preinit_release()` on the `second_stage` and `-Xzygote` paths;
+2. a `/metadata/vold/ksu/modules.rc` search path (tried before
+   `/metadata/watchdog/ksu/modules.rc`);
+3. a **volume-up fastbootd rescue**: 3 × VOLUMEUP stops the input hook.
+
+None of these are reachable from this exploit:
+
+- We insert the LKM directly via `init_module()` (magica path) and then
+  `ksud late-load` — we never go through `/system/bin/init second_stage`, so
+  the new `ksu_preinit_release()` calls are not on our path.
+- The module-RC probe only matters when modules are installed in the module
+  store; this device has none.
+- The input hook is stopped before the rescue counter can accumulate.
+
+## The UAPI bump (5 → 7) is inert
+
+`ksud --version` reports `uapi: 7`. This is `KERNEL_SU_UAPI_VERSION`, which
+upstream bumped `5 → 7`. It does **not** affect this exploit:
+
+- `magica_ksu_probe_loaded_v2` treats the probe as "loaded iff
+  `version != 0`" — it never compares the UAPI number;
+- `struct ksu_get_info_cmd` is still 4 × `__u32` = 16 B, so
+  `KSU_IOCTL_GET_INFO` still encodes to `0x80104b02` (legacy `0x80004b02`);
+- `late-load` still accepts `--package-name`, `--allow-shell`,
+  `--post-magica`, so both call sites remain valid:
+  - `src/umh_root.c` shell script:
+    `ksud late-load --package-name me.weishu.kernelsu --allow-shell`
+  - `src/magica.c`:
+    `execl(path, "ksud", "late-load", "--kmi", kmi, "--package-name", pkg, ...)`
+
+## Deployment (2026-12-12)
+
+```sh
+# host
+adb push android15-6.6_kernelsu-v3.3.2.ko /data/local/tmp/kernelsu.ko
+adb push ksud-v3.3.2                      /data/local/tmp/ksud
+adb shell 'chmod 755 /data/local/tmp/ksud; chmod 666 /data/local/tmp/kernelsu.ko'
+```
+
+Device-side rollback copies kept at:
+
+- `/data/local/tmp/kernelsu.ko.v3.3.1.bak` (330664 B)
+- `/data/local/tmp/ksud.v3.3.1.bak` (6402736 B, `ksud 3.3.1 (uapi: 5)`)
+
+## Rollback
+
+```sh
+adb shell 'cp /data/local/tmp/kernelsu.ko.v3.3.1.bak /data/local/tmp/kernelsu.ko
+           cp /data/local/tmp/ksud.v3.3.1.bak          /data/local/tmp/ksud
+           chmod 755 /data/local/tmp/ksud; chmod 666 /data/local/tmp/kernelsu.ko'
+```
+
+Also re-install the v3.3.1 manager APK, otherwise an upgraded manager's own
+`libksud.so` will re-introduce v3.3.2 on the next `late-load`.
+
+## Not yet verified on hardware
+
+The artifacts are deployed and `ksud --version` is confirmed, but the full
+chain has **not** been re-run with v3.3.2. The last real-device run
+(2026-12-12 19:32) failed in the **slide stage** (A-10, `slide.c`'s 20 exit
+points) and polluted `/proc/sys/kernel/random/boot_id`, requiring a reboot.
+Until A-10 is fixed, a v3.3.2 end-to-end run cannot be expected to succeed for
+reasons unrelated to this update.
