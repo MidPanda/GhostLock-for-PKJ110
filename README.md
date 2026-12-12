@@ -15,10 +15,16 @@ temporary root.
 | Android | 16 (API 36) |
 | KernelSU | v3.3.2 (versionCode `32767`) |
 
-Only tested on the exact kernel and firmware above. The offsets and the
-secureguard/Swordfish neutralization are tied to this build — on anything else
-it just crashes. If you're porting to another device, expect to redo most of
-`src/targets/` from scratch.
+Verified on the kernel and firmware above. The offsets in `src/targets/` are all
+kernel-image-relative (`KIMAGE_TEXT_BASE + offset`), so in principle any device
+running the **same kernel build** can use them unchanged — the device model is
+not a parameter in the chain. What *is* vendor-coupled is the environment
+around the kernel: the secureguard/`oplus` hook neutralization (5/7) and the
+Swordfish mitigation props are ColorOS-specific, and the UMH root stage assumes
+this init/userspace layout. On a different vendor's build those stages would
+need work even with an identical kernel; on the same vendor's build with a
+different kernel sublevel, the offsets would need recomputing. Porting to a
+different device is therefore a `src/targets/` redo only if the kernel differs.
 
 > **Status:** the success path is hardware-verified (chain returns 0, kernel
 > reports `32767`, `su` yields `u:r:ksu:s0`). The injected-failure paths are
@@ -45,7 +51,11 @@ untested.
 
 ## Requirements
 
-- The exact firmware/kernel above. Nothing else is supported.
+- **The same kernel build** as above (the offsets are kernel-image-relative).
+  Other devices running the same kernel build should work in principle; the
+  vendor-specific stages (secureguard hooks, Swordfish props) need a ColorOS
+  userspace. A different kernel needs the `src/targets/` offsets recomputed —
+  see item 6 under [Known limitations](#known-limitations).
 - ADB access to the device.
 - For building: NDK r27d or newer (clang 18, `aarch64-linux-android35`).
 - For root: the KernelSU v3.3.2 LKM + `ksud` (see [KernelSU](#kernelsu)).
@@ -359,8 +369,16 @@ more robustness than exists.
 5. **Cred-patch fallback is essentially untested.** UMH has worked every time
    on this device, so the fallback has barely run.
 
-6. **Not verified on any other build.** Different firmware, kernel sublevel or
-   security patch level will not work.
+6. **Only one build has actually been run.** The chain has been executed on the
+   kernel/firmware listed above and nowhere else. This is a statement about
+   *evidence*, not about a hard limit: the offsets are kernel-image-relative, so
+   another device on the same kernel build should in principle work unchanged,
+   and one on a different kernel should work after recomputing `src/targets/`.
+   That is an expectation from the code structure, **not a verified claim** —
+   nobody has run it on a second device. Two things would need attention first
+   on a non-ColorOS build: the `oplus` secureguard hook scan (5/7) looks for
+   vendor symbols and degrades gracefully but does nothing useful, and the
+   Swordfish prop clearing is OPPO-specific.
 
 7. **Slide-stage boot_id self-repair remains future work.** The only
    plausible route is making the GhostLock constrained write able to write an
