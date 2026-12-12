@@ -327,17 +327,34 @@ more robustness than exists.
    apps crash. The causal chain `slide fails → boot_id dirty` still exists;
    `tools/start.sh` detects it and preserves the pre-run snapshot.
 
-3. **`SLIDE_MAX_ATTEMPTS = 20` does not fit the 115 s timeout.** In practice
-   only ~3 attempts complete before the run is killed; the remaining 17 are
-   dead budget. Changing it requires re-measuring the success rate, so it has
-   been left alone deliberately.
+   *Measured on 2026-12-12:* on a boot where slide fails
+   (`requeue rc=-1 errno=35`), the pre-fix binary corrupted `boot_id` and
+   crashed 9 apps, while the fixed binary left it intact with 0 crashes on the
+   same path. So the hardening removes the *downstream* damage but not the
+   slide-stage capability boundary itself.
 
-4. **Failure paths of the hardening work have no runtime evidence.** The
-   `pr_error → pr_warning` conversions and the route-thread handshake fixes
-   are verified statically (42 functions, zero `exit()` in the dirty window,
-   `bl pthread_join` count confirmed in the disassembly). They cannot be
-   forced to execute on hardware — `pthread_create`/`fork` `EAGAIN` cannot be
-   induced on demand. Static verification is not runtime verification.
+3. **`SLIDE_MAX_ATTEMPTS = 20` still does not fit the 115 s timeout.** Measured:
+   only ~3 attempts complete before the run is killed, so the remaining 17 are
+   dead budget. This is a wall-clock problem, not a constant-tuning problem —
+   each attempt can consume a 60 s parent timeout while the whole run has 115 s
+   that must also fit a 90 s route wait. Fixing it needs a deadline shared
+   between the attempt ladder and the launcher, plus a success-rate
+   measurement to know what to spend the budget on. Left alone deliberately.
+
+4. **Failure paths of the hardening work still have little runtime evidence.**
+   The `pr_error → pr_warning` conversions and the route-thread handshake fixes
+   are verified statically (42 functions, zero `exit()` in the dirty window, the
+   `bl pthread_join` count confirmed in the disassembly). They cannot be forced
+   to execute on hardware — `pthread_create`/`fork` `EAGAIN` cannot be induced
+   on demand. Static verification is not runtime verification.
+
+   *Update 2026-12-12:* two of these paths did get exercised for real, and both
+   were informative. The new "consumer-active" dirty marking never fired (slide
+   never reaches that stage on the current boot), but the new UMH verdict check
+   fired on a **successful** root run and correctly reported that the script had
+   written no `RESULT` line — proving the old success message was a weak signal.
+   The new `SLIDE_GO_TICKS` bound also proved itself by first exposing a
+   regression of mine before being corrected.
 
 5. **Cred-patch fallback is essentially untested.** UMH has worked every time
    on this device, so the fallback has barely run.
@@ -350,7 +367,100 @@ more robustness than exists.
    attacker-chosen arbitrary pointer into `render_slot`; whether it can has
    not been established.
 
+8. **On the 2026-12-12 validation boot, slide never succeeded.** Every attempt
+   logged `slide child requeue rc=-1 errno=35` with `calls=0` and
+   `last_sched_ret=-1`, i.e. the consumer never issued its `sched_setattr` and
+   the PI walk never happened. This is **not** a regression from the audit fixes
+   — the pre-fix baseline binary fails identically on the same boot, and root
+   was still obtained on the run where the FOPS route engaged, so the route
+   ladder is what currently carries the exploit. Whether this is boot-dependent
+   (the kernel's rtmutex state after a long uptime) or a permanent change on
+   this firmware is not established, and there is no N≥10 measurement.
+   **Consequence: do not read "root obtained" as "slide works"** — on that boot
+   they were independent.
+
 ## Changelog
+
+### Unreleased (2026-12-12 security re-audit, fixes verified on device)
+
+A full pre-push audit of every source file found two critical defects in the
+"kernel left pointing at freed memory" class, plus several high/medium issues.
+All were fixed and re-verified on hardware. The decisive test was a
+differential one: the old binary and the new one were run back-to-back on the
+same freshly-rebooted device on the *same* failing slide path. The old binary
+corrupted `boot_id` (`00000000-0000-0000-e894-222a80ffffff`, no self-heal) and
+crashed 9 apps; the new binary left `boot_id` intact with 0 crashes, and on a
+run where the FOPS route engaged it still obtained root (`uid=0`,
+`context=u:r:ksu:s0`) with `boot_id` healthy. Details and line references:
+`verification/26-fixes-and-device-verification.md`.
+
+- **Critical: proven hijack was not recorded as dirty.** The `dirty` /
+  `cfi_dirty_seen` / `misc_fops_maybe_fake` markers were only set after the
+  *next* configfs write succeeded. A short write (the 2 s SIGALRM `EINTR` path)
+  therefore reached `fail:` with all markers clear: the restore block was
+  skipped, the caller's `restore_real_fops_or_park()` early-returned, and the
+  process exited with `*ashmem_misc.fops` still pointing at the sprayed page.
+  Markers are now set on *observation* of the hijack.
+- **Critical: consumer-active abort skipped the counter read.** The 2 s
+  "consumer still active" branch `break`s out before the counters are loaded,
+  so the attempt was routed as a miss with every dirty flag clear even though
+  the store most plausibly had landed. It now marks dirty before breaking, and
+  uses a dedicated `cfi_last_step`.
+- **Colour-bit compare.** The hijack test compared the slot against
+  `fake_fops` exactly, but the documented store is `fake_fops|color`; the low
+  two bits are now masked off so a colour-tagged install is still recognised as
+  a hijack.
+- **`pipe.c` no longer exits in the window.** `make_pipe_object()` used
+  `SYSCHK(pipe())` — an exit — while the fake table was installed. It returns
+  `int` now, `prepare_pipe_buffer_page()` releases what it opened and returns
+  failure, and a `-1`-guarded close helper prevents stdin/double-close.
+- **Half-forged `pipe_buffer` blocked.** A short forge write used to return
+  failure without putting the slot back, which could leave a buffer with the
+  new `page`/`len` and the old `ops` — released later as a `put_page()` on an
+  unreferenced page. Both forge sites now restore the slot first (and park if
+  the restore cannot be confirmed).
+- **`prepare_ctxs()` returns failure instead of exiting on OOM**, together with
+  `try_put_blob_no_zeros`/`try_put_blob_zero_at` and `clone_child()` — all
+  reachable from the retry path inside the window.
+- **Root-safety fixes.** `ksyms.txt` is created `O_EXCL|O_NOFOLLOW` at 0600 and
+  `fstat`-verified (previously a symlink in the 0771 temp directory could turn
+  this uid-0 write into an arbitrary-file overwrite). A `libksud.so` discovered
+  under `/data/app` must now be owned by root or shell and not be
+  group/world-writable before it is executed as root.
+- **SELinux restore now also runs from a `TERM INT HUP` trap**, so an
+  interrupted run cannot leave the device permissive. Restoring it *earlier*
+  was explicitly rejected: it would run the Swordfish mitigation under
+  enforcing and break the app-crash fix.
+- **Success is no longer declared from `execve` alone.** After a UMH pulse the
+  code reads the root script's on-disk status file and reports
+  RESULT-seen / started / wrote-nothing. Live evidence that this matters: a
+  successful root run had `script enter` and `watcher RESULT=OK` but **zero**
+  `script RESULT` lines, i.e. the old `【7/7 获取ROOT】成功` message was printed on
+  a weak signal.
+- **Launcher no longer SIGKILLs a parked payload.** `start.sh` dropped its
+  `sleep 1` + SIGKILL escalation; it sends SIGTERM, waits a real grace period
+  (`GHOSTLOCK_KILL_AFTER_TERM`, default 30 s), and if the payload is still alive
+  it refuses to kill it (that would panic a device with a dirty fops table) and
+  tells the operator to reboot.
+- **Crash guard covers the signals a C bug raises** (`SIGSEGV`, `SIGBUS`,
+  `SIGABRT`, `SIGILL`, `SIGFPE`), not just externally delivered ones. The park
+  message is a compile-time literal, because a SIGSEGV handler must not call
+  `strlen` on a possibly-untrusted stack.
+- **Parent/child timeout mismatch fixed.** `root.c` waited 20 s for a child
+  whose own stages need ~36 s, then declared failure and orphaned a
+  root-credentialled process. The wait is 45 s and the child is killed and
+  reaped on timeout.
+- **`boot_id` repair verdict is no longer shape-only.** Success requires a
+  pre-leak snapshot and a 36-byte match; otherwise the result is reported as
+  unconfirmed instead of being accepted because it "parses as a UUID". The
+  repair also stopped preferring the KASLR-derived address (the P0 alias is
+  correct regardless of KASLR).
+- **`slide.c` handshakes are bounded and child exits reduced.**
+  `slide_pselect_stack_copy()` returns failure instead of exiting; the
+  inter-thread waits have deadlines so a dead peer fails the attempt fast.
+  Note: the first version of this bound the `consume_go` wait too tightly and
+  aborted healthy attempts — caught in the first device run and corrected, since
+  `consume_go` legitimately waits for the full 30 s requeue window.
 
 ### Unreleased (2026-12-12 hardening + repo cleanup)
 

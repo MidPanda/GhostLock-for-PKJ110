@@ -169,8 +169,50 @@ int spawn_root_child(void) {
       g_kallsyms_timed_out = 0;
       alarm(20);
       int ksfd = open("/proc/kallsyms", O_RDONLY | O_CLOEXEC);
+      /*
+       * AUDIT A-11 (round 25, 2026-12-12): this open used to be
+       * O_WRONLY|O_CREAT|O_TRUNC with no O_NOFOLLOW, and the writer is this
+       * child AFTER its cred has been patched to uid 0 with full caps and
+       * after SELinux has been set permissive. /data/local/tmp is a
+       * shell:shell 0771 shell_data_file directory, so any shell-uid process
+       * could pre-plant /data/local/tmp/ksyms.txt as a symlink and have this
+       * root-credentialled write follow it — an arbitrary-file overwrite of up
+       * to 8 MB of kallsyms text with SELinux off.
+       *
+       * umh_root.c's create_script_exclusive() already uses O_EXCL|O_NOFOLLOW
+       * for exactly this reason; the kallsyms dump was the one path that did
+       * not. Unlink-then-O_EXCL|O_NOFOLLOW closes the symlink vector (a
+       * hostile file at the path makes the create fail, after which we simply
+       * skip the dump instead of writing into it), and 0600 keeps the
+       * kernel-address content out of other processes' reach while it exists.
+       * The launcher removes the file at the end of every run.
+       */
+      unlink("/data/local/tmp/ksyms.txt");
       int dumpfd = open("/data/local/tmp/ksyms.txt",
-                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0600);
+      if (dumpfd >= 0) {
+        /* O_EXCL|O_NOFOLLOW guarantee we created it, but verify anyway: we
+         * hold the fd (not the path), so fstat cannot be raced. The child's
+         * cred has already been patched (uid==0 and fsuid==0 — see
+         * patch_cred_identity's 32-byte write at CRED_UID_OFF), so the file we
+         * created must be root-owned. */
+        struct stat dst;
+        memset(&dst, 0, sizeof(dst));
+        if (fstat(dumpfd, &dst) != 0) {
+          pr_warning("root child: kallsyms dump fstat failed errno=%d — "
+                     "skipping dump\n", errno);
+          close(dumpfd);
+          dumpfd = -1;
+        } else if (!S_ISREG(dst.st_mode) || dst.st_uid != 0) {
+          pr_warning("root child: refusing kallsyms dump target "
+                     "(mode=%06o uid=%u)\n",
+                     (unsigned)dst.st_mode, (unsigned)dst.st_uid);
+          close(dumpfd);
+          dumpfd = -1;
+          unlink("/data/local/tmp/ksyms.txt");
+        }
+      }
       if (ksfd >= 0) {
         /* 8MB cap: oplus hook arrays live in .data (later in the seq_file;
          * 2MB only covers core text — run149 missed them). */
@@ -679,15 +721,49 @@ int collect_root_child(int fd) {
     atomic_store(&root_shared->hooks_zeroed, all_ok ? 1 : 0);
   }
 
-  /* child may run Magica stages (adb-root props, ko load, soft reboot) —
-   * allow up to 20s instead of 5s. */
-  for (int i = 0; i < 20000; i++) {
+  /*
+   * AUDIT A-12 (round 25, 2026-12-12): the child may run the Magica stages,
+   * and those are legitimately slower than the old 20 s ceiling:
+   *   magica_install_kernelsu_aso probe loop : 60 x 500 ms = 30 s
+   *   magica_try_load confirmation loop      : 60 x 100 ms ~=  6 s
+   *   adb-root props / prop-area chmod       :             ~1-2 s
+   * i.e. ~36-38 s worst case. Waiting only 20 s made the parent declare
+   * "ROOT failed" while the child was still working, then leave an orphaned
+   * root child running (and, with GHOSTLOCK_MAGICA_SOFT_REBOOT=1, additionally
+   * block in waitpid() for up to another 120 s).
+   *
+   * The budget must also fit the launcher: start.sh kills at 115 s, and the
+   * slide stage plus the FOPS route consume most of it before we get here, so
+   * this cannot simply be raised to cover the absolute worst case. 45 s covers
+   * the 36 s stage ceiling with margin while staying inside a run that reached
+   * this point; if it still times out we now kill the child instead of
+   * leaking it (see below).
+   */
+  for (int i = 0; i < 45000; i++) {
     if (atomic_load(&root_shared->done)) {
       break;
     }
     usleep(1000);
   }
   if (!atomic_load(&root_shared->done)) {
+    /*
+     * AUDIT A-12: do not leave a root-credentialled child behind after
+     * declaring failure — it may later load KSU / flip props / (with
+     * SOFT_REBOOT) kill zygote, all after the parent has restored misc.fops
+     * and reported failure. Kill and reap it.
+     */
+    if (root_child_pid > 0) {
+      pr_warning("root child: still running after 45s — killing pid=%d "
+                 "(reporting failure)\n", (int)root_child_pid);
+      fsync(STDERR_FILENO);
+      if (kill(root_child_pid, SIGKILL) != 0 && errno != ESRCH) {
+        pr_warning("root child: kill(%d) failed errno=%d\n",
+                   (int)root_child_pid, errno);
+      }
+      while (waitpid(root_child_pid, NULL, 0) < 0 && errno == EINTR) {
+        /* retry */
+      }
+    }
     return 0;
   }
 

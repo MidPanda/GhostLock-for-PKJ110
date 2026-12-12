@@ -246,6 +246,39 @@ static int write_root_script(uint8_t sel_orig) {
        * kernel runs argv = {"sh", <script_path>}. SIGKILL cannot be trapped,
        * so this is best-effort; start.sh's GHOSTLOCK_CLEAN also removes it. */
       "trap 'rm -f -- \"$0\"' EXIT\n"
+      /*
+       * AUDIT A-15 (round 25, 2026-12-12): restore SELinux from a SIGNAL trap
+       * as well as on the normal path.
+       *
+       * The parent (install_umh_root) writes permissive before releasing this
+       * child, and on the primary UMH path nothing else restores it: the other
+       * restorer, root.c's install_android_root(), belongs to the fallback path
+       * and does not run when UMH succeeds.
+       *
+       * The normal-path restore sits after the Swordfish loop below, which can
+       * run for up to 15 x 2 s = 30 s, and this shell is SIGKILLed shortly
+       * after it launches ksud. SIGKILL cannot be trapped — but the launcher
+       * (tools/start.sh) sends SIGTERM first and Ctrl-C sends SIGINT, so
+       * trapping those recovers the enforce value in the common cases instead
+       * of leaving the device permissive indefinitely.
+       *
+       * The restored value is the one OBSERVED at start (AUDIT H-5): never
+       * force enforcing=1, because a prior failed run may have left the device
+       * permissive deliberately and forcing 1 would break root.c's "keep
+       * permissive until the framework restarts" contract on a soft reboot.
+       *
+       * $SEL_ORIG is spliced in by the parent right after the shebang, so it is
+       * assigned before this handler can ever run.
+       */
+      "restore_selinux() {\n"
+      "  if [ \"$SEL_ORIG\" = 0 ] || [ \"$SEL_ORIG\" = 1 ]; then\n"
+      "    echo \"$SEL_ORIG\" > /sys/fs/selinux/enforce 2>/dev/null\n"
+      "    echo \"script selinux-restored value=$SEL_ORIG "
+      "enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) ts=$(date +%s)\" "
+      ">> \"$SF\" 2>/dev/null\n"
+      "  fi\n"
+      "}\n"
+      "trap 'restore_selinux; rm -f -- \"$0\"; exit 143' TERM INT HUP\n"
       /* AUDIT M-20 (round 2): the UMH child is started with an EMPTY
        * environment, so PATH may be unset and every bare command name below
        * would fail (silently — this script's stdout goes nowhere). Set it. */
@@ -384,18 +417,9 @@ static int write_root_script(uint8_t sel_orig) {
       "if [ \"$LA\" = 0 ] && [ \"$IN\" = 0 ]; then SF_OK=1; fi\n"
       "echo \"script sf-done ok=$SF_OK launch=[$LA] install=[$IN] ts=$(date "
       "+%s)\" >> \"$SF\"\n"
-      /* AUDIT H-5 (2026-12-05): restore the value we OBSERVED at start
-       * instead of unconditionally forcing enforcing=1. A previous failed
-       * run may have left the device permissive and the operator may want
-       * it that way; forcing 1 also breaks root.c's documented "keep
-       * permissive until the framework restarts" contract when a soft
-       * reboot is queued. */
-      "if [ \"$SEL_ORIG\" = 0 ] || [ \"$SEL_ORIG\" = 1 ]; then\n"
-      "  echo \"$SEL_ORIG\" > /sys/fs/selinux/enforce 2>/dev/null\n"
-      "  echo \"[*] selinux restored to original [$SEL_ORIG]\"\n"
-      "else\n"
-      "  echo \"[*] selinux original unreadable; leaving as-is\"\n"
-      "fi\n"
+      /* AUDIT A-15: reuse the same helper the signal trap uses, so the normal
+       * path and the interrupted path cannot drift apart. */
+      "restore_selinux\n"
       "echo \"[*] enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) "
       "ksu_ok=${KSU_OK:-0}\"\n"
       /* Machine-readable verdict for the operator (the UMH child's stdout
@@ -532,6 +556,42 @@ static int ghostlock_sf_status_reset(void) {
   }
   close(fd);
   return 1;
+}
+
+/*
+ * AUDIT A-16 (round 25, 2026-12-12): does the status file contain `needle`?
+ *
+ * The UMH child's stdout goes nowhere, so the on-disk status file is the ONLY
+ * channel the root script has for reporting what actually happened ("script
+ * enter ...", "script RESULT ksu=... sf=..."). Before this helper nothing in
+ * the exploit ever read it back, which is why a successful execve with a dead
+ * script was indistinguishable from real success.
+ *
+ * Bounded read: the file only ever holds a few dozen short lines, and we cap at
+ * 8 KiB so a hostile/runaway writer in the world-writable directory cannot make
+ * us allocate without limit. Returns 1 if found, 0 otherwise (including on any
+ * open/read error — absence of evidence must not be reported as evidence).
+ */
+static int umh_status_file_has(const char *needle) {
+  if (!needle || !needle[0]) {
+    return 0;
+  }
+  int fd = open(SWORDFISH_STATUS, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return 0;
+  }
+  char buf[8193];
+  size_t len = 0;
+  while (len < sizeof(buf) - 1) {
+    ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+    if (n <= 0) {
+      break;
+    }
+    len += (size_t)n;
+  }
+  close(fd);
+  buf[len] = '\0';
+  return strstr(buf, needle) != NULL;
 }
 
 static void write_sf_watch_script(void) {
@@ -1046,6 +1106,51 @@ int install_umh_root(int configfs_fd) {
 
   pr_success("ROOT 进程已启动\n");
   fsync(STDERR_FILENO);
+  /*
+   * AUDIT A-16 (round 25, 2026-12-12): everything up to here proves only that
+   * the kernel forked `/system/bin/sh <script>` — `complete_done` is set and
+   * `retval == 0` means execve succeeded, nothing more. It does NOT prove the
+   * script ran, that KSU loaded, or that root exists. Printing "ROOT success"
+   * on that basis is the "declare success on a weak signal" failure this
+   * project documents as recurring (the status file's own history records runs
+   * with zero "script RESULT" lines).
+   *
+   * So: give the script a short, bounded window to write its first line, then
+   * report what actually happened. This is best-effort corroboration, not a
+   * gate — the UMH pulse itself already succeeded at this point and reversing
+   * the verdict would be worse than reporting it precisely. The caller sees
+   * the truthfulness in the log; tools/start.sh still re-checks root
+   * independently with `su -c true`.
+   */
+  {
+    int seen_enter = 0;
+    int seen_result = 0;
+    for (int i = 0; i < 30; i++) { /* up to 3s, 100ms steps */
+      if (umh_status_file_has("script enter")) {
+        seen_enter = 1;
+      }
+      if (umh_status_file_has("script RESULT")) {
+        seen_enter = 1;
+        seen_result = 1;
+        break;
+      }
+      if (seen_enter && i >= 10) {
+        break; /* script is running; do not hold the caller for the whole run */
+      }
+      usleep(100000);
+    }
+    if (seen_result) {
+      pr_success("UMH: script reported RESULT (ksu/enforce verdict on disk)\n");
+    } else if (seen_enter) {
+      pr_warning("UMH: script started but has not reported RESULT yet — "
+                 "check %s for the ksu/enforce verdict\n", SWORDFISH_STATUS);
+    } else {
+      pr_warning("UMH: execve succeeded but the script wrote nothing to %s "
+                 "within 3s — the root script may not have run. Verify with "
+                 "'su -c id' before trusting this run.\n", SWORDFISH_STATUS);
+    }
+    fsync(STDERR_FILENO);
+  }
   /*
    * AUDIT H-2b (round 3, 2026-12-06) — DO NOT unlink the script here.
    *

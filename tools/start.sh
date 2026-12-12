@@ -167,9 +167,52 @@ run_1() {
     while kill -0 "$_pid" 2>/dev/null; do
         if [ "$(date +%s)" -ge "$_deadline" ]; then
             kill -TERM -"$_pid" 2>/dev/null || kill -TERM "$_pid" 2>/dev/null
-            sleep 1
-            kill -KILL -"$_pid" 2>/dev/null || kill -KILL "$_pid" 2>/dev/null
-            echo "[!] timeout ${_to}s reached; killed payload group" >> "$LOG"
+            # =============================================================
+            # AUDIT A-18 (round 25, 2026-12-12): DO NOT SIGKILL one second
+            # after SIGTERM.
+            #
+            # The payload's crash guard turns SIGTERM into "park forever
+            # instead of exiting" precisely so the kernel never ends up
+            # pointing at a page the process freed (PANIC_ON_OOPS). The old
+            # `sleep 1` + SIGKILL defeated that completely: every timeout
+            # killed the process while it was parked mid-window, which is the
+            # exact failure the guard exists to prevent.
+            #
+            # The parked process is harmless: it holds a page and does nothing
+            # else, and a reboot clears it. So give it a real grace period and,
+            # if it is still alive after that, leave it alone rather than
+            # forcing the panic. The operator is told to reboot.
+            #
+            # Set GHOSTLOCK_KILL_AFTER_TERM=<sec> to restore the old
+            # force-kill behaviour, or =0 to never force-kill.
+            # =============================================================
+            _grace="${GHOSTLOCK_KILL_AFTER_TERM:-30}"
+            case "$_grace" in
+                ''|*[!0-9]*) _grace=30 ;;
+            esac
+            _i=0
+            while [ "$_i" -lt "$_grace" ]; do
+                kill -0 "$_pid" 2>/dev/null || break
+                _i=$((_i + 1))
+                sleep 1
+            done
+            if kill -0 "$_pid" 2>/dev/null; then
+                if [ "$_grace" = "0" ]; then
+                    echo "[!] timeout ${_to}s reached; payload still alive and" \
+                         "GHOSTLOCK_KILL_AFTER_TERM=0 -> NOT killing." >> "$LOG"
+                else
+                    echo "[!] timeout ${_to}s reached; payload still alive" \
+                         "after ${_grace}s grace." >> "$LOG"
+                    echo "[!] It is parked holding a kernel page. NOT sending" \
+                         "SIGKILL (that would panic the device on a dirty" \
+                         "fops table)." >> "$LOG"
+                fi
+                echo "[!] REBOOT the device to clear the parked payload." \
+                     | tee -a "$LOG"
+                break
+            fi
+            echo "[!] timeout ${_to}s reached; payload exited during the" \
+                 "${_grace}s grace period" >> "$LOG"
             break
         fi
         sleep 1

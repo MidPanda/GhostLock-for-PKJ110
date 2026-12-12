@@ -1853,6 +1853,35 @@ static int magica_find_libksud_recursive(const char *dir, const char *pkg,
       }
     } else if (S_ISREG(st.st_mode) && strcmp(de->d_name, "libksud.so") == 0 &&
                (pkg == NULL || pkg[0] == '\0' || strstr(path, pkg) != NULL)) {
+      /*
+       * AUDIT A-13 (round 25, 2026-12-12): this path is exec'd as ROOT by the
+       * root child (setuid(0) before execl), so it must meet the same trust
+       * bar as the .ko path — magica_read_file() refuses a module whose owner
+       * is neither root nor shell, and refuses group/world-writable files.
+       * Before this check the only requirements were "regular file named
+       * libksud.so" and "path string contains <pkg>", so any installed app
+       * whose package name merely CONTAINS "me.weishu.kernelsu" could ship a
+       * libksud.so that the exploit then executed with uid 0 and full caps.
+       *
+       * /data/app/<...>/lib/arm64/libksud.so inside a real manager install is
+       * root-owned by the package manager; the operator-supplied
+       * KSU_LIBKSUD_PATH (usually /data/local/tmp) is shell-owned, and that
+       * path is handled separately above.
+       */
+      if (st.st_uid != 0 && st.st_uid != 2000) {
+        pr_warning("magica: libksud %s has unexpected owner uid=%u — "
+                   "refusing to exec it as root\n",
+                   path, (unsigned)st.st_uid);
+        fsync(STDERR_FILENO);
+        continue;
+      }
+      if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+        pr_warning("magica: libksud %s is group/world-writable (mode=%06o) — "
+                   "refusing to exec it as root\n",
+                   path, (unsigned)st.st_mode);
+        fsync(STDERR_FILENO);
+        continue;
+      }
       snprintf(out, 512, "%s", path);
       closedir(d);
       return 1;
@@ -1922,12 +1951,45 @@ int magica_install_kernelsu_aso(int *result) {
     _exit(127);
   } else {
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-      if (errno != EINTR) {
+    int reaped = 0;
+    for (;;) {
+      pid_t w = waitpid(pid, &status, 0);
+      if (w == pid) {
+        reaped = 1;
         break;
       }
+      if (w < 0 && errno == EINTR) {
+        continue;
+      }
+      break; /* ECHILD or any other error: status is meaningless */
     }
-    ok = (status & 0xff7f) == 0;
+    /*
+     * AUDIT A-14 (round 25, 2026-12-12): two bugs here.
+     *  (a) `status & 0xff7f` is not a real exit test. It masks off bit 7 and
+     *      the high byte, so exit code 128 (status 0x8000) maps to 0 and reads
+     *      as success, while a signal death is not distinguished properly.
+     *  (b) waitpid was not checked: on ECHILD the code fell through with
+     *      status == 0 and reported ok=1 — the same "weak signal" class the
+     *      AUDIT M fix applied to magica_run().
+     * Use WIFEXITED/WEXITSTATUS, and treat "did not reap" as not-ok. Note this
+     * waits on the INTERMEDIATE process, which exits 0 immediately after the
+     * double-fork, so ok here only means "the fork plumbing worked" — the real
+     * success signal is the KSU probe below (that is why it exists).
+     */
+    if (reaped && WIFEXITED(status)) {
+      ok = (WEXITSTATUS(status) == 0);
+      if (!ok) {
+        pr_warning("magica: late-load intermediate exited %d\n",
+                   WEXITSTATUS(status));
+        fsync(STDERR_FILENO);
+      }
+    } else {
+      ok = 0;
+      pr_warning("magica: late-load waitpid failed or child was signalled "
+                 "(reaped=%d status=0x%x errno=%d)\n",
+                 reaped, (unsigned)status, errno);
+      fsync(STDERR_FILENO);
+    }
   }
   pr_info("magica: KernelSU late-load exec libksud=%s pkg=%s ok=%d errno=%d\n",
           path, pkg, ok, errno);
