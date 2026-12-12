@@ -308,7 +308,11 @@ Real, current, unfixed. Listed so nobody assumes more robustness than exists.
 
 ## Changelog
 
-### Unreleased (2026-12-12 security re-audit)
+The project carries no version tags; entries are grouped by the date of the
+commits that landed them, oldest last. Everything below is committed and pushed
+to `main` — there is no unreleased work in this tree.
+
+### 2026-12-12 — security re-audit
 
 A pre-push audit of every source file found two critical defects in the "kernel
 left pointing at freed memory" class, plus several high/medium issues. All fixed
@@ -355,7 +359,7 @@ repo):
 - **`slide.c`** handshakes are bounded and `slide_pselect_stack_copy()` returns
   failure instead of exiting.
 
-### Unreleased (2026-12-12 hardening + repo cleanup)
+### 2026-12-12 — hardening + repo cleanup
 
 KernelSU **v3.3.1 → v3.3.2 (32767)** sync, hardware-verified
 (`KERNEL_SU_UAPI_VERSION` 5 → 7 is inert for this loader; vermagic unchanged).
@@ -369,10 +373,16 @@ fixed (missing `call` before the clang wrapper), NDK path from the environment,
 `_verify_build.py`'s tautological artifact check replaced, and the `src/build` /
 `src/assets` junctions untracked (336 KB of duplicated binaries).
 
-### v3.3.0 era (2026-09-25) · Earlier (2026-08-19)
+### 2026-09-25 — KernelSU v3.3.0 era
 
-KernelSU v3.3.0 (`32601`) sync and loader alignment; `boot_id` / `loggers`
-root-cause bisection and fix, chain stabilised.
+KernelSU v3.3.0 (`32601`) sync and loader alignment.
+
+### 2026-08-20 — initial import
+
+First public tree; `boot_id` / `loggers` root-cause bisection and fix, chain
+stabilised. (The `perf`-based leak experiments were removed around this time —
+PRFM timing and perf IP sampling both proved unusable from a shell context, see
+the notes in `src/main.c`.)
 
 ## Safety notes
 
