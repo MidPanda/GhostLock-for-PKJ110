@@ -1,7 +1,7 @@
 # CVE-2026-43499 "GhostLock" — OPPO Find X8 Ultra (PKJ110)
 
 针对 `pselect` + rtmutex UAF 的可用 LPE：在 BL 已锁定的设备上拿到 `uid=0`，
-且**不写任何持久分区**。
+全程不刷机、不打补丁、不解除 BL 锁定。
 
 | | |
 |---|---|
@@ -44,7 +44,10 @@
   内核不同则需重算偏移。
 - 设备可 adb 连接。构建需要 NDK r27d+（clang 18，`aarch64-linux-android35`）。
 - 拿 root 需要 KernelSU v3.3.2 的 LKM 与 `ksud` —— **不在本仓库内**。
-- 假定 BL 已锁定且支持锁定状态。本项目不写任何持久分区，root 按设计重启即失效。
+- 假定 BL 已锁定且支持锁定状态。`su` 在重启后失效，除非你主动启用 KSU 用户态
+  （见[清理](#清理顺序不可颠倒)）。注意运行过程**并非**完全不写存储：KSU 路径会创建
+  目录 `/data/adb/ksu`，`GHOSTLOCK_KSU_INSTALL=1` 更会刻意往 `/data/adb` 写入约 5 MB。
+  下方清理会删掉它安装的文件；空目录可能残留（在意的话可 `rmdir /data/adb/ksu`）。
 
 ## 构建
 
@@ -153,7 +156,7 @@ arb-write 可用，只能靠重启恢复。**切勿 `rmmod kernelsu`**，会 pan
 | `GHOSTLOCK_MAGICA_ADB=1` | 设置 adb-root 属性（默认关闭）。 |
 | `GHOSTLOCK_EMBED_SU=1` / `GHOSTLOCK_WALLPAPER=1` | 安装内置 `su` / 设置壁纸（均默认关闭）。 |
 | `GHOSTLOCK_NO_UMH=1` | 跳过 UMH，强制走 cred patch。 |
-| `GHOSTLOCK_NO_SECUREGUARD=1` / `GHOSTLOCK_NO_SWORDFISH=1` | 跳过第 6、7 步 / 跳过 watcher。 |
+| `GHOSTLOCK_NO_SECUREGUARD=1` / `GHOSTLOCK_NO_SWORDFISH=1` | 跳过 secureguard 中和（第 6 步）/ 跳过 Swordfish watcher。 |
 | `GHOSTLOCK_KEEP_ENFORCING=1` / `GHOSTLOCK_KEEP_ADB_ROOT=1` | 保持 SELinux enforcing / 保留 adb-root 属性。 |
 | `GHOSTLOCK_KILL_ADBD=1` | 加载过程中杀掉 `adbd`。 |
 | `GHOSTLOCK_FOPS_MAX_ATTEMPTS` / `GHOSTLOCK_FOPS_SKIP_CFI=1` | 路由尝试次数（默认 24）/ 跳过 CFI。 |
@@ -192,10 +195,13 @@ v3.3.2 对齐（`ksud late-load`、`init_module` + vermagic 修复）。v3.3.2 �
 已加载版本要用三种独立方式核验，因为上报的数字很容易作假：
 
 ```bash
-ksud debug version            # Kernel Version: 32767
-ls -l /system/bin/su          # 5427408 B == v3.3.2 libksud.so
+ksud debug version                                      # Kernel Version: 32767
+su -c 'grep -c kernelsu /proc/modules'                  # 1 = 模块确实活着
 dumpsys package me.weishu.kernelsu | grep versionCode   # 32767
 ```
+
+不要用 `/system/bin/su` 的大小来判断版本——那个二进制来自管理器 APK，字节数会随 APK
+构建变化。请用 `versionCode`。
 
 溯源、UAPI 5 → 7 分析与回滚步骤见 [docs/ksu-artifacts.md](docs/ksu-artifacts.md) 与
 [docs/ksu-sync-v3.3.2.md](docs/ksu-sync-v3.3.2.md)。
@@ -230,9 +236,10 @@ tests/                主机侧单元测试（parser / stream 逻辑）
 2. **slide 失败仍可能污染 `boot_id`，且进程内无法修复。** 这是**能力边界**，不是
    疏忽：修复需要 `configfs_write_once()`，而它只在 `*ashmem_misc.fops` 被劫持后
    才有效——那一步在 slide 之后。已经修好的是：失败现在会被**明确报告**（附带重启
-   指引），而不是进程静默死亡、用户只看到应用闪退。2026-12-12 实测：在 slide 失败
-   （`requeue rc=-1 errno=35`）的那次开机上，修复前的二进制把 `boot_id` 写坏并导致
-   9 个应用崩溃；修复后的二进制在同一条路径上 `boot_id` 完好、0 崩溃。
+   指引），而不是进程静默死亡、用户只看到应用闪退。2026-12-12 实测：在那次 slide
+   失败的开机上（失败特征是 `calls=0`、`last_sched_ret=-1`），修复前的二进制把
+   `boot_id` 写坏并导致 9 个应用崩溃；修复后的二进制在同一条路径上 `boot_id` 完好、
+   0 崩溃。
 
 3. **`SLIDE_MAX_ATTEMPTS = 20` 与 115 秒超时不匹配。** 实测只有约 3 次能跑完就被杀掉，
    剩下 17 次是死额度。这是**墙钟预算**问题而不是调常数：一次尝试可能吃掉 60 秒父进程
@@ -257,11 +264,14 @@ tests/                主机侧单元测试（parser / stream 逻辑）
 7. **slide 阶段自愈 `boot_id` 仍属未来工作。** 唯一可能的方向是让 GhostLock 的受限写
    能把**攻击者选择的指针值**写进 `render_slot`；能否做到尚未确认。
 
-8. **在 2026-12-12 的验证开机上，slide 一次都没成功。** 每次尝试都记录
-   `requeue rc=-1 errno=35`、`calls=0`、`last_sched_ret=-1`——consumer 从未发出
-   `sched_setattr`。这**不是**回归（修复前的基线在同一次开机上失败方式完全相同），
-   而 root 仍通过 FOPS 路由拿到了，说明当前撑起利用链的是路由阶梯。这究竟与开机相关
-   还是这版固件上的永久变化尚未确认。**不要把「拿到 root」读成「slide 正常」。**
+8. **在 2026-12-12 的验证开机上，slide 一次都没成功。** 失败特征是 `calls=0` 与
+   `last_sched_ret=-1`：consumer 从未发出 `sched_setattr`，因此 PI walk 没跑、
+   `boot_id` 也没被覆盖（`slide bad leaked pointer`）。注意这类运行里也会出现
+   `requeue rc=-1 errno=35`，但它**本身不是**失败标志——`errno=35` 是 `EDEADLK`，
+   `slide.c` 的注释说明这正是该内核上的**预期**结果。这**不是**回归（修复前的基线在
+   同一次开机上失败方式完全相同），而 root 仍通过 FOPS 路由拿到了，说明当前撑起利用链
+   的是路由阶梯。这究竟与开机相关还是这版固件上的永久变化尚未确认。
+   **不要把「拿到 root」读成「slide 正常」。**
 
 ## 更新日志
 

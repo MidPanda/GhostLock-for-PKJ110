@@ -1,7 +1,8 @@
 # CVE-2026-43499 "GhostLock" — OPPO Find X8 Ultra (PKJ110)
 
 A working LPE for the `pselect` + rtmutex use-after-free, taking a shell on a
-locked-bootloader device to `uid=0` **without** touching a persistent partition.
+locked-bootloader device to `uid=0` without flashing, patching or unlocking
+anything.
 
 | | |
 |---|---|
@@ -49,8 +50,12 @@ kernel differs.
   offsets.
 - ADB access. Building needs NDK r27d+ (clang 18, `aarch64-linux-android35`).
 - The KernelSU v3.3.2 LKM + `ksud` for root — **not** in this repo.
-- A locked bootloader is assumed and supported. Nothing writes to a persistent
-  partition; root does not survive a reboot by design.
+- A locked bootloader is assumed and supported. `su` does not survive a reboot
+  unless you opt in to the KSU userspace install (see [Cleanup](#cleanup-mandatory-order)).
+  Note that the run is **not** storage-neutral: the KSU path creates the
+  directory `/data/adb/ksu`, and `GHOSTLOCK_KSU_INSTALL=1` deliberately writes
+  ~5 MB under `/data/adb`. The cleanup below removes the files it installs; the
+  empty directory can be left behind (`rmdir /data/adb/ksu` if you care).
 
 ## Build
 
@@ -166,7 +171,7 @@ Most runs need only `GHOSTLOCK_MAGICA=1` (and `DEBUG=1` to diagnose).
 | `GHOSTLOCK_MAGICA_ADB=1` | Set adb-root props (default off). |
 | `GHOSTLOCK_EMBED_SU=1` / `GHOSTLOCK_WALLPAPER=1` | Install the embedded `su` / set the wallpaper (both default off). |
 | `GHOSTLOCK_NO_UMH=1` | Skip UMH root, force the cred-patch path. |
-| `GHOSTLOCK_NO_SECUREGUARD=1` / `GHOSTLOCK_NO_SWORDFISH=1` | Skip stages 6/7 or the watcher. |
+| `GHOSTLOCK_NO_SECUREGUARD=1` / `GHOSTLOCK_NO_SWORDFISH=1` | Skip the secureguard neutralization (6/7) / skip the Swordfish watcher. |
 | `GHOSTLOCK_KEEP_ENFORCING=1` / `GHOSTLOCK_KEEP_ADB_ROOT=1` | Leave SELinux enforcing / keep adb-root props. |
 | `GHOSTLOCK_KILL_ADBD=1` | Kill `adbd` during the load. |
 | `GHOSTLOCK_FOPS_MAX_ATTEMPTS` / `GHOSTLOCK_FOPS_SKIP_CFI=1` | Route attempt count (default 24) / skip CFI. |
@@ -210,10 +215,14 @@ Verify the loaded version three independent ways, because the reported number is
 easy to fake:
 
 ```bash
-ksud debug version            # Kernel Version: 32767
-ls -l /system/bin/su          # 5427408 B == v3.3.2 libksud.so
+ksud debug version                                      # Kernel Version: 32767
+su -c 'grep -c kernelsu /proc/modules'                  # 1 = module really live
 dumpsys package me.weishu.kernelsu | grep versionCode   # 32767
 ```
+
+Do not identify the version by the size of `/system/bin/su` — that binary comes
+from the manager APK, so its byte count changes with the APK build. Use
+`versionCode`.
 
 See [docs/ksu-artifacts.md](docs/ksu-artifacts.md) and
 [docs/ksu-sync-v3.3.2.md](docs/ksu-sync-v3.3.2.md) for provenance, the UAPI 5 → 7
@@ -252,9 +261,9 @@ Real, current, unfixed. Listed so nobody assumes more robustness than exists.
    `configfs_write_once()`, which only works after `*ashmem_misc.fops` is
    hijacked — downstream of slide. What *was* fixed is that the failure is now
    **reported** (with a REBOOT instruction) instead of the process dying
-   silently while apps crash. Measured 2026-12-12: on a boot where slide fails
-   (`requeue rc=-1 errno=35`), the pre-fix binary corrupted `boot_id` and
-   crashed 9 apps; the fixed binary left it intact with 0 crashes.
+   silently while apps crash. Measured 2026-12-12: on the boot where slide failed
+   (signature: `calls=0`, `last_sched_ret=-1`), the pre-fix binary corrupted
+   `boot_id` and crashed 9 apps; the fixed binary left it intact with 0 crashes.
 
 3. **`SLIDE_MAX_ATTEMPTS = 20` does not fit the 115 s timeout.** Only ~3
    attempts complete before the kill, so 17 are dead budget. This is a
@@ -286,13 +295,16 @@ Real, current, unfixed. Listed so nobody assumes more robustness than exists.
    making the GhostLock constrained write able to write an attacker-chosen
    pointer into `render_slot`; whether it can is not established.
 
-8. **On the 2026-12-12 validation boot, slide never succeeded.** Every attempt
-   logged `requeue rc=-1 errno=35`, `calls=0`, `last_sched_ret=-1` — the consumer
-   never issued its `sched_setattr`. **Not** a regression (the pre-fix baseline
-   fails identically) and root was still obtained via the FOPS route, so the
-   route ladder is what currently carries the exploit. Whether this is
-   boot-dependent or permanent on this firmware is unestablished.
-   **Do not read "root obtained" as "slide works".**
+8. **On the 2026-12-12 validation boot, slide never succeeded.** The failure
+   signature was `calls=0` and `last_sched_ret=-1`: the consumer never issued its
+   `sched_setattr`, so the PI walk never ran and `boot_id` was never overwritten
+   (`slide bad leaked pointer`). Note `requeue rc=-1 errno=35` also appears on
+   such runs, but that is *not* itself the failure — `errno=35` is `EDEADLK`,
+   which `slide.c` documents as the expected result on this kernel. **Not** a
+   regression (the pre-fix baseline fails identically), and root was still
+   obtained via the FOPS route, so the route ladder is what currently carries
+   the exploit. Whether this is boot-dependent or permanent on this firmware is
+   unestablished. **Do not read "root obtained" as "slide works".**
 
 ## Changelog
 
