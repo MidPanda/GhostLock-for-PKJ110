@@ -2,8 +2,7 @@
 # GhostLock launcher for PKJ110 (CVE-2026-43499)
 #
 # Usage:
-#   sh start.sh 1        # PRELOAD chain (this project's exploit) -- no reboot needed
-#   sh start.sh 2        # a.so chain (KSU_TARGET_PROFILE) -- reboot path
+#   sh start.sh 1        # run the exploit (no reboot needed)
 #   sh start.sh          # interactive menu
 #
 # Design notes (2026-12-05 update):
@@ -29,8 +28,6 @@ ASO_OLD="$TMP_DIR/preload.so"
 LOG="$TMP_DIR/ghostlock-run.log"
 TIMEOUT_BIN="/system/bin/timeout"
 SF="$TMP_DIR/ghostlock_swordfish.txt"
-
-run_0() { exit 0; }
 
 # Prefer the current build; fall back to the old preload.so if it is missing.
 pick_so() {
@@ -399,35 +396,12 @@ run_1() {
     return $_rc
 }
 
-run_2() {
-    cd "$TMP_DIR" 2>/dev/null || exit 1
-    if [ ! -r "$TMP_DIR/a.so" ]; then
-        echo "[!] a.so missing; run_2 unavailable"
-        exit 1
-    fi
-    echo "=== run_2 $(date '+%F %T') payload=a.so ===" >> "$LOG"
-    _mark=$(wc -l < "$LOG" 2>/dev/null | tr -d ' ')
-    [ -z "$_mark" ] && _mark=0
-    {
-        KSU_TARGET_PROFILE=boot_16.0.3 \
-        KSU_TARGET_DEVICE=PKJ110 \
-        KSU_CHIPID_GATE_OK=1 \
-        KSU_CHIPID=48ec698f \
-        LD_PRELOAD="$TMP_DIR/a.so" /system/bin/true
-    } >> "$LOG" 2>&1
-    _rc=$?
-    tail -n +$((_mark + 1)) "$LOG"
-    echo "=== run_2 done rc=$_rc ===" | tee -a "$LOG"
-    return $_rc
-}
-
 # non-interactive
 if [ -n "$1" ]; then
     case "$1" in
-        0) run_0 ;;
+        0) exit 0 ;;
         1) run_1 ;;
-        2) run_2 ;;
-        *) echo "usage: sh start.sh [0|1|2]" ;;
+        *) echo "usage: sh start.sh [0|1]" ;;
     esac
     exit 0
 fi
@@ -436,14 +410,12 @@ fi
 while true; do
     echo "0) 退出"
     echo "1) 无需重启 (gl-aso.so preload chain)"
-    echo "2) 需要重启 (a.so profile chain)"
     echo -n "> "
     read choice
 
     case "$choice" in
-        0) run_0 ;;
+        0) exit 0 ;;
         1) run_1; break ;;
-        2) run_2; break ;;
         *) ;;
     esac
 done

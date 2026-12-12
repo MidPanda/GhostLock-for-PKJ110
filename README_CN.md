@@ -95,7 +95,7 @@ adb shell
 cd /data/local/tmp && sh start.sh 1
 ```
 
-`start.sh 1` 是不重启的 PRELOAD 链；`sh start.sh` 不带参数会显示菜单。它只是便利
+`start.sh 1` 执行利用；`sh start.sh` 不带参数会显示菜单。它只是便利
 封装，不是利用的必需环节——也可以直接调用载荷（见下）。封装的日志始终完整，因为它在
 内部固定设置了 `DEBUG=1`；想自己控制输出粒度就直接调用载荷。
 

@@ -105,7 +105,7 @@ adb shell
 cd /data/local/tmp && sh start.sh 1
 ```
 
-`start.sh 1` is the no-reboot PRELOAD chain; `sh start.sh` alone shows a menu.
+`start.sh 1` runs the exploit; `sh start.sh` alone shows a menu.
 It is a convenience wrapper, not a required part of the exploit — the payload can
 be run directly (see below). The wrapper always sets `DEBUG=1`, so its log is
 complete; to control verbosity yourself, invoke the payload directly.
