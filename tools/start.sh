@@ -12,16 +12,13 @@
 #   * Output is NOT discarded: it goes to /data/local/tmp/ghostlock-run.log and
 #     is echoed back, so a run can be diagnosed with no PC attached.
 #   * The run gets a timeout so a hang cannot wedge the launcher.
-#   * State/diagnostic files are preserved by default (the previous version
-#     deleted them immediately, destroying the only evidence of what happened).
-#     Set GHOSTLOCK_CLEAN=1 to restore the old delete-after-run behaviour.
+#   * State/diagnostic files: the run log is kept (it is the record of what
+#     happened). Generated root-exec scripts and the swordfish status file are
+#     always removed — see the block above run_1's return for why.
+#     GHOSTLOCK_CLEAN=1 additionally restores the persist.sys.swordfish.* props.
 #
 # Env passthrough (all optional):
-#   GHOSTLOCK_KSU_INSTALL=1   also install KSU userspace -> `su` + u:r:ksu:s0
-#                             (writes ~5MB to persistent /data/adb; on a
-#                              locked-BL device use deliberately + clean up)
-#   GHOSTLOCK_CLEAN=1         delete generated scripts + status file afterwards,
-#                             and restore persist.sys.swordfish.* back to 1 while
+#   GHOSTLOCK_CLEAN=1         restore persist.sys.swordfish.* back to 1 while
 #                             root is still live (they CANNOT be restored at
 #                             shell uid once KSU is gone)
 #   GHOSTLOCK_TIMEOUT=<sec>   timeout for the preload run (default 115)
@@ -57,10 +54,10 @@ run_1() {
 
     _to="${GHOSTLOCK_TIMEOUT:-115}"
 
-    if [ "$GHOSTLOCK_KSU_INSTALL" = "1" ]; then
-        echo "[*] GHOSTLOCK_KSU_INSTALL=1 -> KSU userspace WILL be installed"
-        echo "    (persistent /data/adb; clean up after: see docs)"
-    fi
+    # Note: the exploit installs the KSU userspace unconditionally when it
+    # reaches the root stage (root.c calls magica_install_kernelsu_aso()), so
+    # there is no opt-in switch here. That path writes ~5 MB to persistent
+    # /data/adb regardless of this script's flags; see the cleanup section.
 
     # =====================================================================
     # AUDIT A-4 (round 20, 2026-12-12): snapshot boot_id BEFORE the run.
@@ -229,17 +226,30 @@ run_1() {
         tail -3 "$SF" | tee -a "$LOG"
     fi
 
-    # Always remove the generated scripts. This is NOT optional cleanup like
-    # the log/status below: the UMH-spawned shell is SIGKILLed right after it
-    # launches ksud (verified 2026-12-06 — its own `trap ... EXIT` never runs),
-    # so .ghostlock_root.sh survives EVERY run. It is a root-executable file
-    # sitting in /data/local/tmp (0771 shell_data_file, writable by any
-    # shell-uid process), i.e. a standing local-root surface. The exploit
-    # cannot unlink it safely itself: retval=0 only proves execve("/system/bin/
-    # sh") succeeded, and sh opens the script afterwards, so an early unlink
-    # would silently stop the script from running at all.
-    rm -f "$TMP_DIR/.ghostlock_root.sh" "$TMP_DIR/.ghostlock_sf_watch.sh" \
-          2>/dev/null
+    # ---------------------------------------------------------------------
+    # Remove the files a run should not leave behind.
+    #
+    # Always removed, not opt-in: the UMH-spawned shell is SIGKILLed right after
+    # it launches ksud (verified 2026-12-06 — its own `trap ... EXIT` never
+    # runs), so .ghostlock_root.sh survives EVERY run otherwise. It is a
+    # root-executable file sitting in /data/local/tmp (0771 shell_data_file,
+    # writable by any shell-uid process), i.e. a standing local-root surface.
+    # The exploit cannot unlink it safely itself: retval=0 only proves
+    # execve("/system/bin/sh") succeeded, and sh opens the script afterwards, so
+    # an early unlink would silently stop the script from running at all.
+    #
+    # Kept on purpose:
+    #   ghostlock-run.log        the run record (useful for diagnosis)
+    #   .ghostlock_bid_before    only when boot_id is polluted — the sole
+    #                            surviving copy of the true UUID
+    #
+    # Removed here:
+    #   ghostlock_swordfish.txt  debug status channel; its tail has already
+    #                            been copied into $LOG, so the file itself is
+    #                            redundant.
+    # ---------------------------------------------------------------------
+    rm -f "$SF" "$TMP_DIR/.ghostlock_root.sh" \
+          "$TMP_DIR/.ghostlock_sf_watch.sh" 2>/dev/null
 
     # ---------------------------------------------------------------------
     # AUDIT A-5 (round 19, 2026-12-12): boot_id health check MUST run while
@@ -351,8 +361,7 @@ run_1() {
     fi
 
     if [ "$GHOSTLOCK_CLEAN" = "1" ]; then
-        rm -f "$SF" 2>/dev/null
-        echo "[*] cleaned generated scripts + status file" | tee -a "$LOG"
+        echo "[*] restoring swordfish props" | tee -a "$LOG"
         # The UMH script sets these two persist.* props to 0 so ColorOS's
         # launch-time AOT (Swordfish) stops using the fd path that our hook
         # zeroing breaks. persist.* survives reboot, and once KSU/su are gone
@@ -381,8 +390,9 @@ run_1() {
                  "(they stay 0 until the next successful run)" | tee -a "$LOG"
         fi
     else
-        echo "[*] kept: ghostlock-run.log, ghostlock_swordfish.txt, .ghostlock_*.sh"
-        echo "    (GHOSTLOCK_CLEAN=1 removes them AND restores the"
+        echo "[*] kept: ghostlock-run.log"
+        echo "    (generated scripts + swordfish status are always removed;"
+        echo "     GHOSTLOCK_CLEAN=1 additionally restores the"
         echo "     persist.sys.swordfish.* props to 1 while root is live)"
     fi
 
