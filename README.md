@@ -50,11 +50,16 @@ kernel differs.
   offsets.
 - ADB access. Building needs NDK r27d+ (clang 18, `aarch64-linux-android35`).
 - The KernelSU v3.3.2 LKM + `ksud` for root — **not** in this repo.
-- A locked bootloader is assumed and supported. `su` does not survive a reboot.
-  The run is **not** storage-neutral: the UMH root script unconditionally runs
-  `mkdir -p /data/adb/ksu`, and a full KernelSU userspace install writes roughly
-  5 MB under `/data/adb`. The cleanup below removes the files it installs; the
-  empty directory can be left behind (`rmdir /data/adb/ksu` if you care).
+- A locked bootloader is assumed and supported. `su` does not survive a reboot:
+  it is surfaced by the loaded module, not written to disk (`/` is a read-only
+  erofs mount), and it is gone again after every reboot.
+- The run is **not** storage-neutral, but the writes are KSU's, not this
+  exploit's. The UMH script does `mkdir -p /data/adb/ksu` (umh_root.c:350) and
+  then execs `ksud late-load`; KernelSU itself extracts its helpers
+  (`/data/adb/ksud`, `ksu/bin/{bootctl,busybox}`) on each load, which is where
+  the ~5 MB comes from. On a device that already has KernelSU installed — with
+  modules under `/data/adb/modules` — that data pre-exists and should be left
+  alone. See [Cleanup](#cleanup).
 
 ## Build
 
@@ -128,7 +133,7 @@ live KSU session — so the still-running `su` is the one window in which the
 polluted `boot_id` can be fixed without a reboot (the exploit retries the repair
 on its CFI path). If that window is gone, a **reboot** regenerates `boot_id`.
 Either way, confirm `boot_id` is healthy before removing the KSU userspace (see
-[Cleanup](#cleanup-mandatory-order)).
+[Cleanup](#cleanup)).
 
 ### Direct invocation
 
@@ -158,26 +163,51 @@ from the exit code alone** — check `/proc/modules` and `su -c true`. A bare
 `EXIT=0` from `ksud late-load` is known to happen while the module is *not*
 loaded.
 
-### Cleanup (mandatory order)
+### Cleanup
 
-Root is temporary. Do these **in this order**:
+Root is temporary and goes away by itself. The short version: **reboot**, and
+check two things around it.
 
 ```bash
-# (a) restore the mitigation props while root is still live
-su -c 'setprop persist.sys.swordfish.launchapp.enable 1; \
-       setprop persist.sys.swordfish.installapp.enable 1'
-
-# (b) verify boot_id is healthy
+# (a) verify boot_id is healthy BEFORE rebooting
 adb shell cat /proc/sys/kernel/random/boot_id
 
-# (c) only now remove the KernelSU userspace
-su -c 'rm -f /data/adb/ksud /system/bin/su /data/adb/ksu/bin/{bootctl,busybox,resetprop}'
+# (b) reboot
+adb reboot
+
+# (c) after it comes back, confirm the device is clean
+adb shell 'cat /proc/sys/kernel/random/boot_id; ls /system/bin/su; grep -c kernelsu /proc/modules'
+#   -> a valid UUID, "No such file", and "0"
 ```
 
-Then **reboot**: it drops `kernelsu.ko` and the zeroed secureguard hooks and
-regenerates `boot_id`. Deleting `su`/`ksud` *before* step (b) is how a device
-gets stranded — once they're gone there is no arb-write left and a reboot is the
-only recovery. Do **not** `rmmod kernelsu`; that panics.
+The reboot drops `kernelsu.ko`, restores the original secureguard hooks,
+regenerates `boot_id`, and clears `/system/bin/su` (which the module provides at
+runtime, so it is not a disk file to delete). Do **not** `rmmod kernelsu`;
+that panics.
+
+Step (a) comes first because a polluted `boot_id` is the one thing a reboot
+cannot silently fix for you: it needs a live root session (the exploit's CFI
+path retries `restore_slide_boot_id()`) or the reboot itself. Deleting anything
+before you have checked it just removes the options.
+
+`persist.sys.swordfish.*` is set to `0` during a successful run so ART skips the
+AOT `--oat-fd` path that the zeroed hooks break. Nothing restores them
+automatically: `start.sh` puts both back to `1` only under
+`GHOSTLOCK_CLEAN=1`, and even then only while root is live (at shell uid the
+`setprop` fails). They have also been observed back at `1/1` after a reboot. If
+you find them stuck at `0`, fix them at root before root is gone — or reboot,
+which restored them in every observation so far.
+
+Note the pairing: restoring the props while the hooks are still zeroed
+re-enables the AOT path that those hooks break, so apps launched between the
+restore and the reboot can crash. Restore and reboot right away, or leave them
+at 0 and let the reboot handle both.
+
+Nothing under `/data/adb` needs manual removal. On a device that already runs
+KernelSU, `/data/adb/ksud`, `ksu/bin/*` and `ksu/.allowlist` are KernelSU's own
+state (it re-extracts the helpers on every late-load) plus whatever modules you
+have installed; they are not this exploit's residue and deleting them
+accomplishes nothing.
 
 ### Environment variables
 
@@ -489,11 +519,13 @@ KernelSU v3.3.1 → v3.3.2 (32767), verified on device. `KERNEL_SU_UAPI_VERSION`
 - **`su` is not persistent, by design.** On a locked bootloader, persistence
   turns a recoverable state into an irreversible one. This is intended
   behaviour, not a bug.
-- **Check `boot_id` before deleting `su`/`ksud`** — cleanup must come *after*
-  the health check (see [Cleanup](#cleanup-mandatory-order)).
+- **Check `boot_id` before rebooting** — a polluted value is the one thing only a
+  live root session or the reboot itself can fix, and doing things in the wrong
+  order removes the options (see [Cleanup](#cleanup)).
 - **Do not `rmmod kernelsu`** — it panics.
-- The device stays modified until reboot (secureguard hooks zeroed,
-  `persist.sys.swordfish.*` at 0). Reboot to get back to a clean state.
+- The device stays modified until reboot (secureguard hooks zeroed, and
+  `persist.sys.swordfish.*` at 0 if this run set them). Reboot to get back to a
+  clean state.
 
 ## Thanks
 

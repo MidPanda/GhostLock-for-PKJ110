@@ -44,10 +44,13 @@
   内核不同则需重算偏移。
 - 设备可 adb 连接。构建需要 NDK r27d+（clang 18，`aarch64-linux-android35`）。
 - 拿 root 需要 KernelSU v3.3.2 的 LKM 与 `ksud` —— **不在本仓库内**。
-- 假定 BL 已锁定且支持锁定状态。`su` 在重启后失效。注意运行过程**并非**完全不写存储：
-  UMH root 脚本会无条件执行 `mkdir -p /data/adb/ksu`，完整安装 KernelSU 用户态会往
-  `/data/adb` 写入约 5 MB。下方清理会删掉它安装的文件；空目录可能残留（在意的话可
-  `rmdir /data/adb/ksu`）。
+- 假定 BL 已锁定且支持锁定状态。`su` 在重启后失效：它由加载的模块在运行时提供，并不写
+  入磁盘（`/` 是只读 erofs），每次重启后都会消失。
+- 运行过程**并非**完全不写存储，但写入的是 KernelSU、不是本 exploit。UMH 脚本会执行
+  `mkdir -p /data/adb/ksu`（`umh_root.c:350`），随后 exec `ksud late-load`；
+  KernelSU 自己会在每次加载时解压出 helper（`/data/adb/ksud`、
+  `ksu/bin/{bootctl,busybox}`），那约 5 MB 来自这里。在本来就装了 KernelSU 的设备上
+  （`/data/adb/modules` 下有模块），这些数据是既有的，应当保留。见[清理](#清理)。
 
 ## 构建
 
@@ -114,7 +117,7 @@ cd /data/local/tmp && sh start.sh 1
 configfs arb-write，而它只能通过活着的 KSU 会话触达——所以仍在运行的 `su` 是**无需重启**
 就能修好被污染 `boot_id` 的唯一窗口（载荷会在 CFI 路径上重试修复）。如果这个窗口已经
 错过，**重启**会重新生成 `boot_id`。无论哪种情况，都要在确认 `boot_id` 健康之后再移除
-KSU 用户态（见[清理](#清理顺序不可颠倒)）。
+KSU 用户态（见[清理](#清理)）。
 
 ### 直接调用
 
@@ -140,25 +143,43 @@ GHOSTLOCK_MAGICA=1 DEBUG=1 LD_PRELOAD=./gl-aso.so timeout 115 /system/bin/true
 `/proc/modules` 与 `su -c true`。已知 `ksud late-load` 会在模块**并未加载**的情况下
 返回 `EXIT=0`。
 
-### 清理（顺序不可颠倒）
+### 清理
 
-root 是临时的，要干净退出请**按此顺序**：
+root 是临时的，会自行消失。简版：**重启一次**，前后各确认一件事。
 
 ```bash
-# (a) 趁 root 还活着，恢复缓解属性
-su -c 'setprop persist.sys.swordfish.launchapp.enable 1; \
-       setprop persist.sys.swordfish.installapp.enable 1'
-
-# (b) 确认 boot_id 健康
+# (a) 重启之前先确认 boot_id 健康
 adb shell cat /proc/sys/kernel/random/boot_id
 
-# (c) 现在才删 KernelSU 用户态
-su -c 'rm -f /data/adb/ksud /system/bin/su /data/adb/ksu/bin/{bootctl,busybox,resetprop}'
+# (b) 重启
+adb reboot
+
+# (c) 回来后确认设备已干净
+adb shell 'cat /proc/sys/kernel/random/boot_id; ls /system/bin/su; grep -c kernelsu /proc/modules'
+#   -> 一个合法 UUID、"No such file"、"0"
 ```
 
-然后**重启**：重启会把 `kernelsu.ko` 和已清零的 secureguard hook 一起丢掉，并重新生成
-`boot_id`。在 (b) 之前就删 `su`/`ksud` 会让设备陷入无法自救的状态——删掉之后就再没有
-arb-write 可用，只能靠重启恢复。**切勿 `rmmod kernelsu`**，会 panic。
+重启会丢掉 `kernelsu.ko`、恢复原始 secureguard hook、重新生成 `boot_id`，并清掉
+`/system/bin/su`（它由模块在运行时提供，不是磁盘文件，无需手动删除）。**切勿
+`rmmod kernelsu`**，会 panic。
+
+(a) 放在最前面，是因为被污染的 `boot_id` 是重启唯一不会替你悄悄修好的东西：它需要一个
+活着的 root 会话（载荷的 CFI 路径会重试 `restore_slide_boot_id()`），或者靠重启本身。
+在确认之前就删东西，只会把选项删掉。
+
+成功运行会把 `persist.sys.swordfish.*` 置为 `0`，让 ART 跳过被清零 hook 弄坏的 AOT
+`--oat-fd` 路径。没有任何东西会自动恢复它们：`start.sh` 只在 `GHOSTLOCK_CLEAN=1` 时把两者
+改回 `1`，且必须趁 root 还活着（shell uid 下 `setprop` 会失败）。实测重启后它们也会回到
+`1/1`。若你发现它们卡在 `0`，请在 root 消失之前改回来——或者直接重启，至今为止每次重启
+都恢复了。
+
+注意这是个配对操作：在 hook 仍被清零时恢复属性，会重新启用那些 hook 弄坏的 AOT 路径，
+所以从恢复到重启之间启动的应用可能崩溃。要恢复就立刻重启，否则就让它们保持 0，交给重启
+一并处理。
+
+`/data/adb` 下不需要手动删任何东西。在本来就装了 KernelSU 的设备上，`/data/adb/ksud`、
+`ksu/bin/*`、`ksu/.allowlist` 属于 KernelSU 自己的状态（每次 late-load 都会重新解压出
+helper），再加上你自己装的模块；它们不是本 exploit 的残留，删掉也没有意义。
 
 ### 环境变量
 
@@ -420,11 +441,11 @@ KernelSU v3.3.1 → v3.3.2（32767），已真机验证。`KERNEL_SU_UAPI_VERSIO
 
 - **`su` 按设计不持久。** BL 已锁定的设备上，持久化会把可恢复状态变成不可逆状态。
   这是有意行为，不是 bug。
-- **删 `su`/`ksud` 之前先检查 `boot_id`**——清理必须在健康检查**之后**
-  （见[清理顺序](#清理顺序不可颠倒)）。
+- **重启之前先检查 `boot_id`**——被污染的值只有一个活着的 root 会话或重启本身能修复，
+  顺序反了会把可选项删掉（见[清理](#清理)）。
 - **切勿 `rmmod kernelsu`**，会 panic。
-- 重启前设备都处于被修改状态（secureguard hook 已清零、`persist.sys.swordfish.*` 为 0）。
-  重启即可回到干净状态。
+- 重启前设备都处于被修改状态（secureguard hook 已清零、`persist.sys.swordfish.*` 若为 0
+  则是这次运行所致）。重启即可回到干净状态。
 
 ## 致谢
 
