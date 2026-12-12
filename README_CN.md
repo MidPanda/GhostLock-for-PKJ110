@@ -22,7 +22,7 @@
 > **状态：**成功路径已真机验证（链路返回 0、内核报 `32767`、`su` 得到
 > `u:r:ksu:s0`）。失败注入路径只做了静态验证——见[已知缺陷](#已知缺陷)。
 
-## 攻击链（7 步）
+## 攻击链
 
 ```
 1/7 KASLR 泄漏      pselect + boot_id（nfnetlink logger 指针）
@@ -44,10 +44,10 @@
   内核不同则需重算偏移。
 - 设备可 adb 连接。构建需要 NDK r27d+（clang 18，`aarch64-linux-android35`）。
 - 拿 root 需要 KernelSU v3.3.2 的 LKM 与 `ksud` —— **不在本仓库内**。
-- 假定 BL 已锁定且支持锁定状态。`su` 在重启后失效，除非你主动启用 KSU 用户态
-  （见[清理](#清理顺序不可颠倒)）。注意运行过程**并非**完全不写存储：KSU 路径会创建
-  目录 `/data/adb/ksu`，`GHOSTLOCK_KSU_INSTALL=1` 更会刻意往 `/data/adb` 写入约 5 MB。
-  下方清理会删掉它安装的文件；空目录可能残留（在意的话可 `rmdir /data/adb/ksu`）。
+- 假定 BL 已锁定且支持锁定状态。`su` 在重启后失效。注意运行过程**并非**完全不写存储：
+  UMH root 脚本会无条件执行 `mkdir -p /data/adb/ksu`，完整安装 KernelSU 用户态会往
+  `/data/adb` 写入约 5 MB。下方清理会删掉它安装的文件；空目录可能残留（在意的话可
+  `rmdir /data/adb/ksu`）。
 
 ## 构建
 
@@ -95,8 +95,9 @@ adb shell
 cd /data/local/tmp && sh start.sh 1
 ```
 
-`start.sh 1` 是不重启的 PRELOAD 链；`sh start.sh` 不带参数会显示菜单。不加 `DEBUG=1`
-只输出步骤标记和最终判定，加了则输出完整诊断日志。
+`start.sh 1` 是不重启的 PRELOAD 链；`sh start.sh` 不带参数会显示菜单。该脚本始终以
+详细模式运行（launcher 里无条件设了 `DEBUG=1`），因此日志是完整的；通过这个脚本没有
+「只输出标记」的模式。
 
 **动任何东西之前先看判定。** `start.sh` 会在运行前快照
 `/proc/sys/kernel/random/boot_id`，结束后再检查一次：
@@ -106,8 +107,9 @@ cd /data/local/tmp && sh start.sh 1
 [*] boot_id OK [a0afc14a-8334-4da8-b561-2ef9efad363f]
 ```
 
-如果看到 `boot_id POLLUTED or MALFORMED`，**先不要删 `su`/`ksud`**——修复需要活着的
-root 会话（见下方清理）。
+如果看到 `boot_id POLLUTED or MALFORMED`，**先不要删 `su`/`ksud`**——没有自动修复；
+活着的 root 会话是手动修复的唯一机会（趁 root 还在时调用 `restore_slide_boot_id()`）。
+否则重启，`boot_id` 会重新生成。见下方清理。
 
 不想用封装脚本时可直接调用：
 
@@ -140,7 +142,7 @@ su -c 'rm -f /data/adb/ksud /system/bin/su /data/adb/ksu/bin/{bootctl,busybox,re
 ```
 
 然后**重启**：重启会把 `kernelsu.ko` 和已清零的 secureguard hook 一起丢掉，并重新生成
-`boot_id`。在 (b) 之前就删 `su`/`ksud` 正是把设备搞成「砖」的方式——删掉之后就再没有
+`boot_id`。在 (b) 之前就删 `su`/`ksud` 会让设备陷入无法自救的状态——删掉之后就再没有
 arb-write 可用，只能靠重启恢复。**切勿 `rmmod kernelsu`**，会 panic。
 
 ### 环境变量
@@ -247,11 +249,10 @@ tests/                主机侧单元测试（parser / stream 逻辑）
    超时共享一个截止时间，并且先测出成功率。故意没动。
 
 4. **加固逻辑的失败路径仍然缺少运行时证据。** `pr_error → pr_warning` 的改造和握手修复
-   只做了静态验证（42 个函数、脏窗口内 `exit()` 为 0、反汇编里 `bl pthread_join` 的
-   数量已确认）；`pthread_create`/`fork` 的 `EAGAIN` 没法按需制造。**静态验证不等于
-   运行时验证。** 有两条路径确实被跑到了：新的 UMH 判定检查在**一次成功**的运行里
-   触发，并如实报告脚本没写 `RESULT` 行；新的 `SLIDE_GO_TICKS` 上限则先暴露了我自己
-   引入的一个回归，然后才被修正。
+   只做了静态验证（42 个函数、脏窗口内 `exit()` 为 0）；`pthread_create`/`fork` 的
+   `EAGAIN` 没法按需制造。**静态验证不等于运行时验证。** 有两条路径确实被跑到了：新的
+   UMH 判定检查在**一次成功**的运行里触发，并如实报告脚本没写 `RESULT` 行；新的
+   `SLIDE_GO_TICKS` 上限则先暴露了我自己引入的一个回归，然后才被修正。
 
 5. **cred patch 回退路径基本没测过**——此设备上 UMH 每次都成功。
 

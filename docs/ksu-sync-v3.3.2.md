@@ -130,11 +130,18 @@ so device compatibility does not depend on which of the two is loaded.
 Without the v3.3.1 APK, restoring only the `.ko`/`ksud` pair will not downgrade
 the loaded module.
 
-## Not yet verified on hardware
+## Hardware status
 
-The artifacts are deployed and `ksud --version` is confirmed, but the full
-chain has **not** been re-run with v3.3.2. The last real-device run
-(2026-12-12 19:32) failed in the **slide stage** (A-10, `slide.c`'s 20 exit
-points) and polluted `/proc/sys/kernel/random/boot_id`, requiring a reboot.
-Until A-10 is fixed, a v3.3.2 end-to-end run cannot be expected to succeed for
-reasons unrelated to this update.
+The v3.3.2 artifacts were deployed and the chain has since been re-run on the
+device: it reaches the FOPS route, `su` yields `uid=0` with `context=u:r:ksu:s0`,
+and `/proc/modules` shows `kernelsu` live. `ksud debug version` reports `32767`.
+
+Two caveats from that run, both recorded in the README's known limitations:
+
+- The **slide stage failed** on that boot (`calls=0`, `last_sched_ret=-1`). This
+  is not a v3.3.2 regression — the pre-fix baseline fails identically on the same
+  boot — and root was still obtained through the FOPS route.
+- An earlier run in this same sync (2026-12-12 19:32) did fail in the slide stage
+  and polluted `boot_id`, requiring a reboot. That was the incident that
+  motivated the A-10 / dirty-window hardening; `slide.c` no longer has
+  executable `exit()` calls in the parent path.

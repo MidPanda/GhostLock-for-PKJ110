@@ -50,11 +50,10 @@ kernel differs.
   offsets.
 - ADB access. Building needs NDK r27d+ (clang 18, `aarch64-linux-android35`).
 - The KernelSU v3.3.2 LKM + `ksud` for root — **not** in this repo.
-- A locked bootloader is assumed and supported. `su` does not survive a reboot
-  unless you opt in to the KSU userspace install (see [Cleanup](#cleanup-mandatory-order)).
-  Note that the run is **not** storage-neutral: the KSU path creates the
-  directory `/data/adb/ksu`, and `GHOSTLOCK_KSU_INSTALL=1` deliberately writes
-  ~5 MB under `/data/adb`. The cleanup below removes the files it installs; the
+- A locked bootloader is assumed and supported. `su` does not survive a reboot.
+  The run is **not** storage-neutral: the UMH root script unconditionally runs
+  `mkdir -p /data/adb/ksu`, and a full KernelSU userspace install writes roughly
+  5 MB under `/data/adb`. The cleanup below removes the files it installs; the
   empty directory can be left behind (`rmdir /data/adb/ksu` if you care).
 
 ## Build
@@ -107,8 +106,8 @@ cd /data/local/tmp && sh start.sh 1
 ```
 
 `start.sh 1` is the no-reboot PRELOAD chain; `sh start.sh` alone shows a menu.
-Without `DEBUG=1` it prints step markers and the verdict; `DEBUG=1` prints the
-full diagnostic log.
+It always runs verbose (`DEBUG=1` is set unconditionally in the launcher), so
+the payload log is complete; there is no markers-only mode through this script.
 
 **Read the verdict before touching anything.** `start.sh` snapshots
 `/proc/sys/kernel/random/boot_id` before the run and re-checks it afterwards:
@@ -119,7 +118,9 @@ full diagnostic log.
 ```
 
 If you see `boot_id POLLUTED or MALFORMED`, **do not delete `su`/`ksud` yet** —
-repair needs a live root session (see cleanup below).
+there is no automatic repair; a live root session is the only chance at a manual
+fix (`restore_slide_boot_id()` while root is up). Otherwise reboot, which
+regenerates it. See [Cleanup](#cleanup-mandatory-order).
 
 Direct invocation, if you don't want the wrapper:
 
@@ -274,12 +275,11 @@ Real, current, unfixed. Listed so nobody assumes more robustness than exists.
 
 4. **Failure paths have little runtime evidence.** The `pr_error → pr_warning`
    conversions and handshake fixes are verified statically (42 functions, zero
-   `exit()` in the dirty window, `bl pthread_join` count checked in
-   disassembly); `pthread_create`/`fork` `EAGAIN` can't be forced on demand.
-   Static verification is not runtime verification. Two paths did get exercised:
-   the new UMH verdict check fired on a **successful** run and correctly reported
-   that the script wrote no `RESULT` line, and the new `SLIDE_GO_TICKS` bound
-   exposed a regression of mine before being corrected.
+   `exit()` in the dirty window); `pthread_create`/`fork` `EAGAIN` can't be
+   forced on demand. Static verification is not runtime verification. Two paths
+   did get exercised: the new UMH verdict check fired on a **successful** run and
+   correctly reported that the script wrote no `RESULT` line, and the new
+   `SLIDE_GO_TICKS` bound exposed a regression of mine before being corrected.
 
 5. **Cred-patch fallback is essentially untested** — UMH works every time here.
 

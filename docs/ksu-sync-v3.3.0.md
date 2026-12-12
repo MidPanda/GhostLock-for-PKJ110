@@ -33,7 +33,9 @@ was already upstream-compatible and is unchanged.
 
 - `_rebuild.bat` exit 0, rebuilt `preload.so` (hash in the commit).
 - `src/magica.c` diff limited to the five areas above; UMH/scripts untouched.
-- `tools/preflight-swordfish.ps1` still passes on the rebuilt `preload.so`.
+- The out-of-tree `preflight-swordfish.ps1` check still passed on the rebuilt
+  `preload.so` (the script is kept outside this repo, so it is not runnable by
+  following this document alone).
 - On-device run was NOT possible during this sync (device offline). The
   previous known-good build is preserved for A/B if needed.
 

@@ -15,8 +15,10 @@ Release page: <https://github.com/tiann/KernelSU/releases/tag/v3.3.2>
 
 The LKM embeds `KERNEL_SU_VERSION = 32767` (verified by decoding the AArch64
 `MOVZ` immediate in the module: two `mov w9, #0x7fff` sites at `.text+0xf384`
-and `.text+0xf494`, the same two sites that carried `#0x7fa8`/32680 in
-v3.3.1). The manager APK on the target device must be updated to v3.3.2
+and `.text+0xf494`). The corresponding sites in v3.3.1 were `.text+0xdf38` and
+`.text+0xe024` (`mov w12, #0x7fa8` = 32680), i.e. the code shifted between
+releases — the offsets are not stable and must be re-derived per artifact. The
+manager APK on the target device must be updated to v3.3.2
 (`versionCode=32767`) for the reported version to match what this repo ships.
 
 > Note: upstream defines `KERNEL_SU_UAPI_VERSION = 7` at v3.3.2 (it was `5` at

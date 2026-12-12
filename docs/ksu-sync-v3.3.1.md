@@ -58,7 +58,7 @@ Host side:
 
 - `_rebuild.bat` exit 0, zero warnings; `preload.so` unchanged in content
   (`src/` untouched, so the rebuilt hash equals the committed one).
-- `tools/preflight-swordfish.ps1` PASS.
+- Out-of-tree `preflight-swordfish.ps1` check: PASS (not shipped in this repo).
 - `tests/magica-line-stream/run-harness.ps1` — positive 25/25 PASS,
   negative control 5 FAIL (still sensitive).
 
@@ -80,10 +80,11 @@ Device side: see `verification/08-ksu-v3.3.1-sync.md`.
 git revert <this-commit>
 _rebuild.bat
 
-# workspace artifacts — v3.3.0 files are kept under their versioned names
+# workspace artifacts
 del android15-6.6_kernelsu-v3.3.1.ko
 del ksud-v3.3.1
-# then point the push/load step back at:
+# then point the push/load step back at the v3.3.0 release artifacts, which must
+# be re-downloaded:
 #   android15-6.6_kernelsu-v3.3.0.ko
 #   ksud-v3.3.0
 ```
