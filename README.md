@@ -308,158 +308,157 @@ Real, current, unfixed. Listed so nobody assumes more robustness than exists.
 
 ## Changelog
 
-No version tags. Entries are by date, oldest last.
+No version tags. Entries are by date, oldest last. Each entry lists the changes
+that landed on that date.
 
 ### 2026-12-12
 
-Audited every source file before pushing. Found two bugs that could leave the
-kernel holding a pointer to freed memory, plus a set of smaller ones. Fixed all
-of them and re-tested on the device.
+Kernel memory safety:
 
-The dirty-window bugs first. `dirty`, `cfi_dirty_seen` and `misc_fops_maybe_fake`
-were only set after the next `configfs_write_once` succeeded. If that write came
-back short — the 2 s SIGALRM `EINTR` path does this — execution reached `fail:`
-with every marker still clear. The restore block was skipped, the caller's
-`restore_real_fops_or_park()` returned early because its flag was 0, and the
-process exited with `*ashmem_misc.fops` still pointing at the sprayed page. The
-markers are now set the moment the hijack is observed. The consumer-active abort
-had the same problem: it broke out before loading the counters, so a write that
-had probably landed was routed as a miss with all flags clear. It marks dirty
-before breaking now.
+1. `dirty`, `cfi_dirty_seen` and `misc_fops_maybe_fake` were assigned only after
+   the subsequent `configfs_write_once()` succeeded. On a short write (the 2 s
+   SIGALRM `EINTR` path) control reached `fail:` with all three markers clear:
+   the restore block in `try_cfi_stage()` was skipped, `restore_real_fops_or_park()`
+   early-returned on its zero flag, and the process exited with
+   `*ashmem_misc.fops` still referencing the sprayed page. The markers are now
+   assigned when the hijack is observed.
+2. The consumer-active abort in `do_pselect_fake_lock_route()` broke before
+   loading `consumer_calls`/`consumer_success`, routing a store that had landed
+   as a miss with every dirty marker clear. The abort now sets the dirty markers
+   before breaking.
+3. The hijack test compared the slot against `fake_fops` exactly, but the store
+   is `fake_fops|color` (rb-tree colour in the low bits). The comparison now
+   masks the low two bits.
+4. `make_pipe_object()` used `SYSCHK(pipe())` (implicit `exit(-1)`) and is
+   reached from `prepare_pipe_buffer_page()` with the fake table installed. It
+   returns `int`; on failure it releases the descriptors opened so far and
+   returns `(uintptr_t)-1`, which its call sites already handle. A `-1`-guarded
+   close helper prevents closing stdin or double-closing on a later reset.
+5. A short forge write returned failure without restoring the `pipe_buffer`
+   slot. A partially forged buffer (new `page`/`len`, previous `ops`) could then
+   be released by `reset_pipe_attempt()`, calling `put_page()` on a page the pipe
+   never referenced. Both forge sites now call `pipe_restore_slot()` first.
+6. Four allocation-failure paths called `exit()` from inside the window:
+   `prepare_ctxs()`, `try_put_blob_no_zeros()`, `try_put_blob_zero_at()` and
+   `clone_child()`. They return failure; the groom loops in
+   `prepare_kernel_page()` check the return value.
 
-The hijack comparison was an exact match against `fake_fops`, but the store is
-documented as `fake_fops|color`. The low two bits are masked off now.
+Root stage:
 
-`make_pipe_object()` called `SYSCHK(pipe())`, which is `exit(-1)`, and it runs
-with the fake table installed. It returns `int`. On failure it releases what it
-opened and returns `(uintptr_t)-1`, which its callers already handle. A
-`-1`-guarded close helper keeps the next reset from closing stdin or closing a
-descriptor twice.
+7. `/data/local/tmp/ksyms.txt` was opened `O_CREAT|O_TRUNC` without
+   `O_NOFOLLOW` in a 0771 directory by a process holding uid 0 with SELinux
+   permissive. A shell-uid symlink at that path turned the dump into an
+   arbitrary-file overwrite. It is now created `O_EXCL|O_NOFOLLOW` at 0600 and
+   validated with `fstat()` on the held descriptor.
+8. `magica_find_libksud_recursive()` accepted any regular file named
+   `libksud.so` whose path contained the package string, then exec'd it as root.
+   Candidates must now be owned by root or shell and must not be group- or
+   world-writable, matching the check `magica_read_file()` already applied to
+   the module.
+9. `install_umh_root()` returned success on `kernel_execve()` alone, which
+   proves only that the kernel forked `/system/bin/sh`. The root script's status
+   file is now read back and the verdict reported from it.
 
-A short forge write returned failure without putting the `pipe_buffer` back. A
-buffer with the new `page` and `len` but the old `ops` would then be released
-later as a `put_page()` on a page the pipe never referenced. Both forge sites
-restore the slot before returning.
+SELinux and boot_id:
 
-Four OOM paths called `exit()` from inside the window: `prepare_ctxs()`,
-`try_put_blob_no_zeros()`, `try_put_blob_zero_at()` and `clone_child()`. They
-return failure now, and the groom loops in `prepare_kernel_page()` check it.
+10. `/sys/fs/selinux/enforce` restore now also runs from a `TERM INT HUP` trap,
+    so an interrupted run cannot leave the device permissive. Restoring earlier
+    in the script was rejected because the Swordfish mitigation would then run
+    under enforcing.
+11. `restore_slide_boot_id()` accepted a value on shape alone (version-4 UUID
+    syntax). It now requires a pre-leak snapshot and a 36-byte match, and reports
+    the result as unconfirmed otherwise. It also no longer prefers the
+    KASLR-derived address; the P0 physmap alias denotes the same physical bytes
+    regardless of KASLR.
 
-Two root-stage holes. `ksyms.txt` was created with `O_CREAT|O_TRUNC` and no
-`O_NOFOLLOW` in a 0771 directory, by a process that already had uid 0 and a
-permissive SELinux. A symlink planted by any shell-uid process turned that into
-an arbitrary-file overwrite. It is `O_EXCL|O_NOFOLLOW` at 0600 now, then
-`fstat`-checked on the held fd. Separately, a `libksud.so` found under
-`/data/app` was exec'd as root on the strength of its filename alone; it now has
-to be root- or shell-owned and not group/world-writable, the same bar the `.ko`
-path already used.
+Process lifecycle:
 
-SELinux is restored from a `TERM INT HUP` trap as well as on the normal path, so
-an interrupted run cannot leave the device permissive. Restoring it earlier was
-rejected: the Swordfish mitigation that follows would then run under enforcing
-and the app-crash fix would break.
+12. `collect_root_child()` waited 20 s for a child whose own stages require
+    approximately 36 s, then reported failure and left a root-credentialled
+    process running. The wait is 45 s and the child is killed and reaped on
+    timeout.
+13. `slide_pselect_stack_copy()` returns `-1` instead of exiting. The
+    inter-thread handshakes are bounded so that a dead peer fails the attempt
+    instead of blocking until the parent's 60 s `select` timeout.
 
-Success was being declared from `execve` alone. `install_umh_root()` returning 1
-proves the kernel forked `/system/bin/sh` and nothing more. The root script
-writes its own verdict to a status file; that file is read back now. It turned
-out a run that did obtain root wrote no `RESULT` line at all, so the old
-`【7/7 获取ROOT】成功` message was printing on a weak signal.
+Power:
 
-`boot_id` repair accepted a value on shape alone — "parses as a version-4 UUID".
-It requires a pre-leak snapshot and a 36-byte match now, and reports unconfirmed
-otherwise. It also stopped preferring the KASLR-derived address, since the P0
-alias names the same bytes regardless of KASLR and depending on `kaslr_base`
-only added a way to get it wrong.
+14. Two poll loops in `main.c` and `slide.c` used
+    `__asm__ volatile("yield")`. On arm64 YIELD is a scheduling hint that does
+    not deschedule, so a thread pinned to a core held that core at 100% for the
+    idle interval between attempts, and indefinitely once the process parked.
+    Both use `sleep` now.
+15. Threads whose last observer has already returned changed from `sleep(1)` to
+    `sleep(30)`, reducing timer wakeups by 30x for the remaining uptime.
+16. `consumer_thread` is retired after the route instead of leaked.
+    `punch_consume_stop` was only ever assigned 0, so its loop could not
+    terminate.
+17. The pipe stage's helper child is bounded to approximately 20 minutes. A
+    failure path that missed the cleanup point previously left it asleep until
+    reboot, holding mm_struct slab and memfds and waking every 60 s.
 
-`root.c` waited 20 s for a child whose own stages need about 36 s, then declared
-failure and left a root-credentialled process running. 45 s now, and the child
-is killed and reaped on timeout.
+Build and tooling:
 
-`slide_pselect_stack_copy()` returns `-1` instead of exiting, and the
-inter-thread waits have deadlines so a dead peer fails the attempt quickly.
+18. `.gitattributes` pins line endings; `*.bat` remains CRLF for `cmd.exe`.
+19. `_rebuild.bat` invoked the clang `.cmd` wrapper without `call`, so
+    `cmd.exe` did not return and a failed build reported success.
+20. The NDK path is read from `ANDROID_NDK_HOME`, `NDK_ROOT` or `NDK`.
+21. `_verify_build.py` compared two artifact paths that resolved to the same
+    file on Windows (junction) and degraded to a warning on Linux. Replaced with
+    existence and non-empty checks that fail.
+22. `src/build` and `src/assets` junctions are no longer tracked (each binary
+    was stored twice, 336 KB).
+23. `tools/start.sh` added with a structural `boot_id` check; its timeout path
+    no longer sends SIGKILL to a parked payload.
+24. `tests/magica-line-stream` harness added.
 
-Power. The exploit parks instead of exiting on several paths, so anything that
-spins keeps burning until reboot. Two poll loops used
-`__asm__ volatile("yield")`; on arm64 YIELD is a hint and does not deschedule,
-so a thread pinned to a core held that core at 100% for the idle part of every
-run and indefinitely once the process parked. They sleep now. Threads whose only
-observer had already returned went from `sleep(1)` to `sleep(30)`, cutting timer
-wakeups by 30x for the rest of uptime. The consumer thread is retired after the
-route instead of leaked. The pipe stage's helper child is capped at ~20 minutes;
-before, a failure path that missed the cleanup point left it asleep forever,
-holding tens of MB of `mm_struct` slab plus memfds and waking every 60 s.
-
-Build and repo. `.gitattributes` pins line endings, `*.bat` stays CRLF for
-`cmd.exe`. `_rebuild.bat` invoked the clang `.cmd` wrapper without `call`, so
-`cmd.exe` never returned and a broken build looked like a success; fixed. The
-NDK path comes from `ANDROID_NDK_HOME` / `NDK_ROOT` / `NDK` instead of being
-hardcoded. `_verify_build.py`'s "both artifact copies match" check was a
-tautology on Windows, because the second path was a junction to the first, and
-it silently disappeared on Linux; replaced with checks that fail. Stopped
-tracking the `src/build` and `src/assets` junctions, which stored every binary
-twice. `tools/start.sh` added with a structural `boot_id` check; its timeout
-path no longer SIGKILLs a parked payload. Added the
-`tests/magica-line-stream` harness.
-
-KernelSU v3.3.1 → v3.3.2 (32767), verified on the device.
-`KERNEL_SU_UAPI_VERSION` went 5 → 7, which this loader never reads. vermagic is
-unchanged.
+KernelSU v3.3.1 → v3.3.2 (32767), verified on device. `KERNEL_SU_UAPI_VERSION`
+5 → 7 is not read by this loader. vermagic is unchanged.
 
 ### 2026-12-06
 
-UMH phase markers. A device run wrote "script enter" and then nothing, while KSU
-did load — the kernel UMH stdout goes nowhere, so the status file was the only
-place to look. The script now appends a line before and after each blocking
-step.
-
-Rollback ordering. `pr_error()` never returns, so failure paths exited before
-the dangling fake `work_struct` could be unlinked. Rollback runs first now and
-the process parks instead of exiting.
+1. The UMH root script appends phase markers to the status file before and after
+   each blocking step. The kernel UMH stdout is not capturable, so the status
+   file is the only diagnostic channel.
+2. Rollback now precedes the exit path in the UMH failure handler.
+   `pr_error()` never returns, so rollback of the fake `work_struct` was
+   previously unreachable; the path now rolls back and parks.
 
 ### 2026-12-05
 
-Secureguard hook scan. The loop advanced by the full chunk but only examined
-`off + 0x90 <= n`, so structs starting in the last 0x88 bytes of a chunk were
-never looked at — a deterministic ~5% blind spot, and one reason different runs
-reported different kretprobe counts.
-
-The "unregistered hook" test only required the pointers to look like module
-text, so a plain `{fn,fn}` pair in a module's `.data` could be read as a
-kretprobe and zeroed. It requires the complete unregistered shape now.
-
-`proc_modules_has()` reads all of `/proc/modules`. A single 8 KiB read truncated
-on a device with many modules and produced a false "KSU not loaded".
-
-Route/consumer handshake ordering (C-1..C-6). The pselect payload is re-armed
-only after the replacement page exists, and the consumer's `sched_setattr` is
-waited on before the counters are read. Without that, a landed write is routed
-as a miss and the retry frees a page the consumer is still walking.
+1. `secureguard` hook scan advanced by `SG_CHUNK` while testing
+   `off + 0x90 <= n`, so structures starting in the final 0x88 bytes of a chunk
+   were never examined (~5% of the scan range).
+2. The unregistered-hook test required only 8-byte alignment with module-text
+   pointer shape, so a `{fn,fn}` pair in a module's `.data` could be zeroed as a
+   kretprobe. It now requires the complete unregistered structure.
+3. `proc_modules_has()` reads all of `/proc/modules`; a single 8 KiB read
+   truncated on devices with many modules and reported KernelSU as not loaded.
+4. `do_pselect_fake_lock_route()` re-arm ordering (audit C-1, C-3): the payload
+   is re-armed only after `prepare_good_kernel_page()` produces the replacement
+   page, and the consumer's `sched_setattr()` is awaited before the counters are
+   read.
 
 ### 2026-09-25
 
-KernelSU v3.3.0 (32601) sync and loader alignment. Artifact provenance added
-under `docs/`.
+1. KernelSU v3.3.0 (32601) loader alignment.
+2. Artifact provenance documented under `docs/`.
 
 ### 2026-08-20
 
-First public tree.
-
-Dropped the PRFM timing scan and the perf IP-sampling leak. PRFM is an async
-hint, and the PKJ110 shell has no `CAP_PERFMON`, so `perf_event_open` always
-returns `EACCES`. Neither worked once.
-
-Wrote down the fork-safety rule that everything later depends on: the process
-must not exit while `*ashmem_misc.fops` is fake. Plenty of later work is just
-applying it.
-
-Bisected `boot_id` / `loggers`. The hybrid UUID — low half near fake KIMAGE, high
-half the p0 of `bootid_data` — identified the GhostLock write and pointed at
-`loggers[1]` as the slot that needs repairing.
+1. PRFM timing scan and perf IP-sampling leak removed. PRFM is an asynchronous
+   hint, and the PKJ110 shell lacks `CAP_PERFMON`, so `perf_event_open()` returns
+   `EACCES` unconditionally.
+2. Fork-safety invariant established: the process must not exit while
+   `*ashmem_misc.fops` references the fake table.
+3. `boot_id` / `loggers` root cause identified from the hybrid UUID (low half
+   near fake KIMAGE, high half the P0 alias of `bootid_data`); `loggers[1]` is
+   the render slot requiring repair.
 
 ### 2026-07-23
 
-Crash triage of the hybrid-UUID corruption, and the baseline device facts the
-leak and repair code builds on (KIMAGE class bits, p0 physmap aliasing).
+1. Crash triage of the hybrid-UUID corruption.
+2. Baseline device facts established: KIMAGE class bits and P0 physmap aliasing.
 
 ## Safety notes
 

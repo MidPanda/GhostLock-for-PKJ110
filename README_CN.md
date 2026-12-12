@@ -275,129 +275,128 @@ tests/                主机侧单元测试（parser / stream 逻辑）
 
 ## 更新日志
 
-不打版本标签，按日期分组，越旧越靠后。
+不打版本标签，按日期分组，越旧越靠后。每条列出当日落地的改动。
 
 ### 2026-12-12
 
-推送前把全部源码审了一遍。找到两个会让内核握着已释放内存指针的 bug，外加一批小问题。
-都修了，并在真机上重新测过。
+内核内存安全：
 
-先说脏窗口那两个。`dirty`、`cfi_dirty_seen`、`misc_fops_maybe_fake` 原本要等下一次
-`configfs_write_once` 成功才置位。可那次写有可能短写——2 秒 SIGALRM 的 `EINTR` 路径
-就会——这时所有标记还是 0，代码走到 `fail:`，恢复块被跳过，调用方的
-`restore_real_fops_or_park()` 因为标志为 0 直接返回，进程退出时
-`*ashmem_misc.fops` 还指着喷射页。现在改成观察到劫持的那一刻就置位。
-consumer 活跃时中止有同样的问题：它在读计数器之前就 break，于是一次大概已经落地的
-写被当成未命中、所有标志为 0。现在先标脏再 break。
+1. `dirty`、`cfi_dirty_seen`、`misc_fops_maybe_fake` 原本要等随后的
+   `configfs_write_once()` 成功后才赋值。短写时（2 秒 SIGALRM `EINTR` 路径）
+   控制流到达 `fail:` 而三个标记均为 0：`try_cfi_stage()` 的恢复块被跳过，
+   `restore_real_fops_or_park()` 因标志为 0 提前返回，进程退出时
+   `*ashmem_misc.fops` 仍引用喷射页。现改为在观察到劫持时即赋值。
+2. `do_pselect_fake_lock_route()` 中 consumer 活跃的中止分支在读取
+   `consumer_calls`／`consumer_success` 之前就 break，导致已落地的写入被判为
+   未命中且所有 dirty 标记为 0。现于 break 前赋值 dirty 标记。
+3. 劫持判定原本将槽位与 `fake_fops` 精确比较，但写入值为 `fake_fops|color`
+   （低两位为 rb-tree 颜色）。现屏蔽低两位后比较。
+4. `make_pipe_object()` 使用 `SYSCHK(pipe())`（隐式 `exit(-1)`），且由
+   `prepare_pipe_buffer_page()` 在假 fops 表已装载时调用。改为返回 `int`；
+   失败时释放已打开的描述符并返回 `(uintptr_t)-1`，其调用点已处理该返回值。
+   新增 `-1` 守卫的关闭辅助函数，避免后续 reset 关闭 stdin 或重复关闭。
+5. 伪造写短写时返回失败而未还原 `pipe_buffer` 槽位。半伪造的缓冲区
+   （新的 `page`／`len`，旧 `ops`）随后会被 `reset_pipe_attempt()` 释放，
+   对 pipe 从未引用的页调用 `put_page()`。两个伪造点现均先调用
+   `pipe_restore_slot()`。
+6. 四条分配失败路径在窗口内调用 `exit()`：`prepare_ctxs()`、
+   `try_put_blob_no_zeros()`、`try_put_blob_zero_at()`、`clone_child()`。
+   现返回失败；`prepare_kernel_page()` 中的 groom 循环检查返回值。
 
-劫持判断原来拿 `pre_fops != fake_fops` 精确比较，但写入值文档里写的是
-`fake_fops|color`。现在屏蔽低两位。
+提权阶段：
 
-`make_pipe_object()` 用的是 `SYSCHK(pipe())`，也就是 `exit(-1)`，而它在假 fops 表已经
-装上的时候运行。改成返回 `int`，失败时释放已开的对象并返回 `(uintptr_t)-1`——调用方
-本来就在处理这个返回值。另加了一个 `-1` 守卫的关闭函数，免得下一次 reset 关掉 stdin
-或者把同一个 fd 关两次。
+7. `/data/local/tmp/ksyms.txt` 原以 `O_CREAT|O_TRUNC` 打开，未使用
+   `O_NOFOLLOW`，目录权限 0771，而执行写入的进程已持有 uid 0 且 SELinux 处于
+   permissive。shell uid 在该路径放置符号链接即可将其转为任意文件覆盖。现以
+   `O_EXCL|O_NOFOLLOW`、0600 创建，并在已持有的描述符上以 `fstat()` 校验。
+8. `magica_find_libksud_recursive()` 原本接受任意名为 `libksud.so` 且路径包含
+   包名的普通文件，随后以 root 执行。现要求属主为 root 或 shell，且不可被组或
+   其他用户写入，与 `magica_read_file()` 对模块已有的检查一致。
+9. `install_umh_root()` 仅凭 `kernel_execve()` 即返回成功，而这只能证明内核
+   fork 了 `/system/bin/sh`。现读回 root 脚本的状态文件并据此判定。
 
-伪造写短写时直接返回失败，没有把 `pipe_buffer` 放回去。一个 `page` 和 `len` 是新的、
-`ops` 还是旧的缓冲区，之后会被当成正常缓冲释放，对 pipe 从没引用过的页做
-`put_page()`。两个伪造点现在都先还原槽位再返回。
+SELinux 与 boot_id：
 
-四个 OOM 路径在窗口内调了 `exit()`：`prepare_ctxs()`、`try_put_blob_no_zeros()`、
-`try_put_blob_zero_at()`、`clone_child()`。现在返回失败，并且
-`prepare_kernel_page()` 里的 groom 循环会检查它。
+10. `/sys/fs/selinux/enforce` 的恢复除正常路径外也由 `TERM INT HUP` 的 trap
+    执行，中断的运行不会使设备停留在 permissive。未采用更早恢复的方案：随后的
+    Swordfish 缓解措施将在 enforcing 下运行。
+11. `restore_slide_boot_id()` 原本仅凭形状（version-4 UUID 语法）接受结果。现要求
+    存在运行前快照且 36 字节完全匹配，否则报告为未确认。同时不再优先使用 KASLR
+    派生地址；P0 physmap 别名与 KASLR 无关，指向相同的物理字节。
 
-提权阶段两个洞。`ksyms.txt` 原来用 `O_CREAT|O_TRUNC` 打开，没有 `O_NOFOLLOW`，目录
-是 0771，而写它的进程此时已经是 uid 0 且 SELinux 处于 permissive。任何 shell uid 的
-进程预先放个符号链接，这就是一次任意文件覆盖。现在用 `O_EXCL|O_NOFOLLOW` 以 0600
-创建，再在已持有的 fd 上 `fstat` 校验。另一个是 `/data/app` 下找到的 `libksud.so`，
-原来光凭文件名就以 root 执行；现在要求属主是 root 或 shell、且不能被组/其他用户写，
-跟 `.ko` 路径早就有的标准一致。
+进程生命周期：
 
-SELinux 除正常路径外也从 `TERM INT HUP` 的 trap 里恢复，中断的运行不会把设备留在
-permissive。没有选择更早恢复：那样后面的 Swordfish 缓解会在 enforcing 下跑，应用的
-防崩溃修复就废了。
+12. `collect_root_child()` 原本等待子进程 20 秒，而该子进程自身阶段约需 36 秒，
+    随后报告失败并遗留一个持 root 的进程。现为 45 秒，超时则终止并回收。
+13. `slide_pselect_stack_copy()` 返回 `-1` 而非退出。线程间握手加入边界，同伴
+    已终止时使本次尝试失败，而不是阻塞至父进程 60 秒 `select` 超时。
 
-成功判定原来只看 `execve`。`install_umh_root()` 返回 1 只能证明内核 fork 了
-`/system/bin/sh`，仅此而已。root 脚本会把自己的结论写进状态文件，现在会读回来。
-实测发现有一次确实拿到了 root 的运行，脚本**根本没写** `RESULT` 行——也就是说旧那句
-`【7/7 获取ROOT】成功` 一直是在弱信号上打印的。
+功耗：
 
-`boot_id` 修复原来只看形状，只要“能解析成一个 version-4 UUID”就认。现在必须有运行前
-快照且 36 字节完全匹配，否则报未确认。同时不再优先用 KASLR 派生地址——P0 别名跟
-KASLR 无关，指向的是同一批字节，依赖 `kaslr_base` 只是多了一条出错的路。
+14. `main.c` 与 `slide.c` 中的两个轮询循环使用
+    `__asm__ volatile("yield")`。arm64 上 YIELD 是调度提示，不会让出 CPU，
+    绑定到某核的线程在两次尝试之间的空闲区间会将该核占用至 100%，进程驻留后
+    则无限期持续。现改为 `sleep`。
+15. 最后一个观察者已返回的线程由 `sleep(1)` 改为 `sleep(30)`，剩余开机时间内的
+    定时唤醒次数降至 1/30。
+16. `consumer_thread` 在路由结束后回收而非泄漏。`punch_consume_stop` 此前仅被
+    赋值为 0，其循环无法终止。
+17. pipe 阶段的辅助子进程上限设为约 20 分钟。此前错过清理点的失败路径会使其
+    持续休眠至重启，占用 mm_struct slab 与 memfd，并每 60 秒唤醒一次。
 
-`root.c` 只等子进程 20 秒，而它自己的阶段需要约 36 秒，于是判失败并留下一个持 root
-的进程在跑。改成 45 秒，超时就 kill 并回收。
+构建与工具：
 
-`slide_pselect_stack_copy()` 改成返回 `-1` 而不是退出；线程间的等待加了截止时间，
-同伴已经死了的时候能快速失败。
+18. `.gitattributes` 固定换行符；`*.bat` 保持 CRLF 以适配 `cmd.exe`。
+19. `_rebuild.bat` 调用 clang 的 `.cmd` 包装器时缺少 `call`，`cmd.exe` 未返回，
+    导致失败的构建报告成功。
+20. NDK 路径从 `ANDROID_NDK_HOME`、`NDK_ROOT` 或 `NDK` 读取。
+21. `_verify_build.py` 比较的两个产物路径在 Windows 上解析为同一文件
+    （junction），在 Linux 上降级为警告。已替换为会失败的存在性与非空检查。
+22. 不再跟踪 `src/build` 与 `src/assets` 两个 junction（每个二进制存储两份，
+    共 336 KB）。
+23. 新增 `tools/start.sh`，含结构化 `boot_id` 检查；其超时路径不再向驻留的载荷
+    发送 SIGKILL。
+24. 新增 `tests/magica-line-stream` 测试。
 
-功耗。这个利用在多条路径上选择驻留而不是退出，所以任何自旋都会一直烧到重启。两个轮询
-循环用的是 `__asm__ volatile("yield")`；arm64 上 YIELD 只是提示、不会让出 CPU，绑定到
-某个核的线程会把那个核打到 100%——每次运行的空闲段如此，进程一旦驻留就无限期如此。
-改成 sleep。唯一观察者已经返回的线程从 `sleep(1)` 改成 `sleep(30)`，剩余开机时间的
-定时唤醒降到 1/30。consumer 线程在路由结束后回收，不再泄漏。pipe 阶段的辅助子进程
-上限设成约 20 分钟；在此之前，任何错过清理点的失败路径都会让它永久睡下去，占着几十 MB
-的 `mm_struct` slab 和 memfd，每 60 秒醒一次。
-
-构建和仓库。`.gitattributes` 固定换行，`*.bat` 保持 CRLF 给 `cmd.exe` 用。
-`_rebuild.bat` 调 clang 的 `.cmd` 包装器时少了 `call`，`cmd.exe` 不返回，坏掉的构建
-看起来像成功；已修。NDK 路径改成读 `ANDROID_NDK_HOME` / `NDK_ROOT` / `NDK`，不再
-硬编码。`_verify_build.py` 里“两份产物一致”那个检查在 Windows 上是恒真的（第二个
-路径是指向第一个的 junction），在 Linux 上又直接消失；换成真正会失败的检查。取消跟踪
-`src/build` 和 `src/assets` 两个 junction，它们让每个二进制存了两份。新增
-`tools/start.sh`，带结构化的 `boot_id` 检查，超时路径不再 SIGKILL 驻留的载荷。新增
-`tests/magica-line-stream` 测试。
-
-KernelSU v3.3.1 → v3.3.2（32767），已真机验证。`KERNEL_SU_UAPI_VERSION` 从 5 变成
-7，这个加载器从不读它。vermagic 没变。
+KernelSU v3.3.1 → v3.3.2（32767），已真机验证。`KERNEL_SU_UAPI_VERSION`
+5 → 7 不被本加载器读取。vermagic 未变。
 
 ### 2026-12-06
 
-UMH 阶段标记。真机上出现过脚本写了 "script enter" 之后再无输出、而 KSU 确实加载成功的
-情况——内核 UMH 的 stdout 无处可去，状态文件是唯一能看的地方。现在脚本在每个阻塞步骤
-前后各追加一行。
-
-回滚顺序。`pr_error()` 永不返回，所以失败路径会在悬空的伪造 `work_struct` 被摘链之前
-就退出。现在先回滚，然后驻留而不是退出。
+1. UMH root 脚本在每个阻塞步骤前后向状态文件追加阶段标记。内核 UMH 的 stdout
+   无法捕获，状态文件是唯一的诊断通道。
+2. UMH 失败处理程序中回滚先于退出路径执行。`pr_error()` 永不返回，此前针对伪造
+   `work_struct` 的回滚不可达；现先回滚再驻留。
 
 ### 2026-12-05
 
-secureguard hook 扫描。循环按整块前进，却只检查 `off + 0x90 <= n`，于是每块最后
-0x88 字节内起始的结构体从来没被看过——确定性的大约 5% 盲区，也是不同运行报出不同
-kretprobe 数的原因之一。
-
-“未注册 hook”的判定原来只要求指针看起来像模块代码，模块 `.data` 里一个普通的
-`{fn,fn}` 对子就可能被当成 kretprobe 清零。现在要求完整的未注册形状。
-
-`proc_modules_has()` 现在读整个 `/proc/modules`。单次 8 KiB 读在模块多的设备上会截断，
-产生“KSU 未加载”的误判。
-
-路由/consumer 的握手顺序（C-1..C-6）。只有替换页就位后才重新装填 pselect 载荷，并且
-在读计数器前等 consumer 的 `sched_setattr` 结束。否则已经落地的写会被判成未命中，重试
-时又释放了 consumer 还在遍历的页。
+1. `secureguard` hook 扫描按 `SG_CHUNK` 前进，却以 `off + 0x90 <= n` 判定，导致
+   每个块最后 0x88 字节内起始的结构体从未被检查（约占扫描范围 5%）。
+2. 未注册 hook 的判定仅要求 8 字节对齐且指针形状符合模块代码，模块 `.data` 中的
+   `{fn,fn}` 对子可能被当作 kretprobe 清零。现要求完整的未注册结构形状。
+3. `proc_modules_has()` 读取完整的 `/proc/modules`；单次 8 KiB 读取在模块较多的
+   设备上会被截断，并将 KernelSU 报告为未加载。
+4. `do_pselect_fake_lock_route()` 装填顺序（审计 C-1、C-3）：仅在
+   `prepare_good_kernel_page()` 产出替换页之后装填载荷，并在读取计数器前等待
+   consumer 的 `sched_setattr()` 完成。
 
 ### 2026-09-25
 
-KernelSU v3.3.0（32601）同步与加载器对齐。产物溯源补在 `docs/` 下。
+1. KernelSU v3.3.0（32601）加载器对齐。
+2. 产物溯源记录于 `docs/`。
 
 ### 2026-08-20
 
-首个公开代码树。
-
-去掉了 PRFM 时序扫描和 perf IP 采样泄漏。PRFM 是异步提示，而 PKJ110 的 shell 没有
-`CAP_PERFMON`，`perf_event_open` 恒返回 `EACCES`。两者一次都没成功过。
-
-写下了后来一切都依赖的 fork 安全规则：`*ashmem_misc.fops` 是假的时候，进程绝不能退出。
-后面不少工作其实就是在落实这一条。
-
-二分定位了 `boot_id` / `loggers`。混合 UUID——低半部接近 fake KIMAGE，高半部是
-`bootid_data` 的 p0——确定了 GhostLock 的写，也指出需要修的是 `loggers[1]` 那个槽。
+1. 移除 PRFM 时序扫描与 perf IP 采样泄漏。PRFM 是异步提示，且 PKJ110 的 shell
+   缺少 `CAP_PERFMON`，`perf_event_open()` 无条件返回 `EACCES`。
+2. 确立 fork 安全不变量：`*ashmem_misc.fops` 引用伪造表时进程不得退出。
+3. 由混合 UUID（低半部接近 fake KIMAGE，高半部为 `bootid_data` 的 P0 别名）确定
+   `boot_id` / `loggers` 的根因；`loggers[1]` 为需要修复的 render 槽位。
 
 ### 2026-07-23
 
-混合 UUID 损坏的崩溃归因，以及泄漏和修复代码所依赖的基础设备事实（KIMAGE 类位、
-p0 physmap 别名）。
+1. 混合 UUID 损坏的崩溃归因。
+2. 确立基础设备事实：KIMAGE 类位与 P0 physmap 别名关系。
 
 ## 安全说明
 
