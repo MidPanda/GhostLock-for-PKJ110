@@ -1,0 +1,37 @@
+# Normalize text files to LF in the repository.
+#
+# Why: this project is edited on Windows (core.autocrlf=true is common) but the
+# shell scripts under tools/ are executed on-device by /system/bin/sh. If those
+# scripts are checked out with CRLF, the shebang and every command line break
+# with "not found" errors on Android. Pinning eol=lf in the repo makes the
+# content identical on every platform regardless of local autocrlf settings.
+#
+# Git normalizes these files to LF when committing (text=auto) and checks them
+# out as LF (eol=lf), so a Windows clone and a Linux clone produce byte-identical
+# working trees.
+
+* text=auto
+
+# Source and scripts: always LF, on every platform.
+*.c            text eol=lf
+*.h            text eol=lf
+*.inc          text eol=lf
+*.S            text eol=lf
+*.s            text eol=lf
+*.sh           text eol=lf
+*.py           text eol=lf
+*.md           text eol=lf
+*.ps1          text eol=lf
+*.gitignore    text eol=lf
+.gitattributes text eol=lf
+
+# Windows batch files must keep CRLF: cmd.exe mis-parses LF-only .bat files in
+# some configurations (labels, multi-line blocks). These are the only tracked
+# files where CRLF is the correct on-disk form.
+*.bat          text eol=crlf
+
+# Binary assets: never normalize, never diff.
+*.so           binary
+*.exe          binary
+*.webp         binary
+*.ko           binary

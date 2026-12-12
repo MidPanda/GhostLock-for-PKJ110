@@ -33,11 +33,20 @@ was already upstream-compatible and is unchanged.
 
 - `_rebuild.bat` exit 0, rebuilt `preload.so` (hash in the commit).
 - `src/magica.c` diff limited to the five areas above; UMH/scripts untouched.
-- `tools/preflight-swordfish.ps1` still passes on the rebuilt `preload.so`.
+- The out-of-tree `preflight-swordfish.ps1` check still passed on the rebuilt
+  `preload.so` (the script is kept outside this repo, so it is not runnable by
+  following this document alone).
 - On-device run was NOT possible during this sync (device offline). The
   previous known-good build is preserved for A/B if needed.
 
 ## Rollback
+
+> **The versioned artifacts referenced below are no longer in this workspace.**
+> Kept as a record of the upgrade procedure. Downgrading a device whose manager
+> APK is newer additionally requires that release's manager APK
+> (`versionCode=32601` for v3.3.0) — the standalone `.ko`/`ksud` pair alone is
+> overridden on the next `late-load`. See
+> [ksu-sync-v3.3.2.md](ksu-sync-v3.3.2.md#rollback).
 
 ```bash
 # repo

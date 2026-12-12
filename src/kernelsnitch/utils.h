@@ -151,14 +151,28 @@ static inline void pin_to_core(size_t core)
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core, &cpuset);
-    SYSCHK(sched_setaffinity(0, sizeof(cpu_set_t), &cpuset));
+    /*
+     * AUDIT A-10 (round 24, 2026-12-12): was SYSCHK(sched_setaffinity(...)) =
+     * pr_error() = exit(-1). run_exploit calls this AFTER the slide stage, so
+     * by then GhostLock may already have dirtied the boot_id render slot.
+     * Affinity is a TIMING optimisation (keeps the pselect waiter and the
+     * consumer off each other's core); losing it degrades the route, it does
+     * not justify killing the only process that can still repair the kernel.
+     */
+    if (sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) != 0) {
+        pr_warning("pin_to_core(%zu) failed errno=%d — continuing unpinned "
+                   "(timing only)\n", core, errno);
+    }
 }
 
 static inline void reset_cpu_pin(void)
 {
     cpu_set_t cpuset;
     memset(&cpuset, 0xff, sizeof(cpu_set_t));
-    SYSCHK(sched_setaffinity(0, sizeof(cpu_set_t), &cpuset));
+    /* AUDIT A-10 (round 24): same reasoning as pin_to_core above. */
+    if (sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) != 0) {
+        pr_warning("reset_cpu_pin failed errno=%d — continuing\n", errno);
+    }
 }
 
 static inline void set_limit(void)
@@ -174,9 +188,28 @@ static inline void set_limit(void)
 
 static inline void set_unbuffer(void)
 {
-    SYSCHK(setvbuf(stdin,  NULL, _IONBF, 0));
-    SYSCHK(setvbuf(stdout, NULL, _IONBF, 0));
-    SYSCHK(setvbuf(stderr, NULL, _IONBF, 0));
+    /*
+     * AUDIT A-10 (round 24, 2026-12-12): were SYSCHK() = pr_error() = exit(-1).
+     * These run in run_exploit's prologue, long before the slide stage can
+     * dirty anything, so exit() here was not the incident cause. They are
+     * converted anyway because "no exit() reachable from run_exploit" is a
+     * property worth holding unconditionally: the cost of checking is zero,
+     * and the next person to move this call must not have to rediscover that
+     * it can terminate the process. Buffering is a performance nicety; losing
+     * it must never be fatal.
+     */
+    if (setvbuf(stdin, NULL, _IONBF, 0) != 0) {
+        pr_warning("set_unbuffer: setvbuf(stdin) failed errno=%d (continuing)\n",
+                   errno);
+    }
+    if (setvbuf(stdout, NULL, _IONBF, 0) != 0) {
+        pr_warning("set_unbuffer: setvbuf(stdout) failed errno=%d "
+                   "(continuing)\n", errno);
+    }
+    if (setvbuf(stderr, NULL, _IONBF, 0) != 0) {
+        pr_warning("set_unbuffer: setvbuf(stderr) failed errno=%d "
+                   "(continuing)\n", errno);
+    }
 }
 
 static inline void set_proc_name(const char *name)

@@ -40,20 +40,81 @@ pid_t root_child_pid = -1;
 int root_ready_pipe[2] = {-1, -1};
 struct root_shared *root_shared;
 
+/* Defined below; used by the magica_done decision above it. */
+static int ksu_module_present(void);
+
+/*
+ * AUDIT H-0d (round 2, 2026-12-05): SIG_IGN cannot interrupt a blocked read(),
+ * so the kallsyms "20 s guard" never fired and the child could wedge in D
+ * state. A real handler (no SA_RESTART) makes the read return EINTR; the
+ * timeout is recorded so the caller can refuse to proceed instead of running
+ * setuid(0) with live anti-root hooks.
+ */
+static volatile sig_atomic_t g_kallsyms_timed_out;
+
+static void kallsyms_alarm_handler(int sig) {
+  (void)sig;
+  g_kallsyms_timed_out = 1;
+}
+
 int spawn_root_child(void) {
   int prot = PROT_READ | PROT_WRITE;
   int flags = MAP_SHARED | MAP_ANONYMOUS;
-  root_shared = SYSCHK(mmap(NULL, sizeof(*root_shared), prot, flags, -1, 0));
+  /*
+   * AUDIT P-4 (round 4, 2026-12-12): these four SYSCHK()s each expand to
+   * printf + exit(-1). spawn_root_child() runs ONLY from
+   * install_android_root(), which only runs on the UMH-failure fallback — i.e.
+   * with *ashmem_misc.fops still the fake table (try_cfi_stage() restores it
+   * only after install_android_root returns). Exiting here therefore leaves a
+   * dangling file_operations table -> PANIC_ON_OOPS, which is strictly worse
+   * than a failed fallback.
+   *
+   * Round 3 fixed exactly this reasoning for root.c:1248 (the SELinux restore)
+   * and missed these four. They now report failure the normal way; the caller
+   * already does `if (!spawn_root_child()) return 0;`.
+   */
+  void *shm = mmap(NULL, sizeof(*root_shared), prot, flags, -1, 0);
+  if (shm == MAP_FAILED) {
+    pr_warning("root child: mmap(root_shared) failed errno=%d — cannot spawn\n",
+               errno);
+    fsync(STDERR_FILENO);
+    return 0;
+  }
+  root_shared = shm;
   memset(root_shared, 0, sizeof(*root_shared));
-  SYSCHK(pipe(root_ready_pipe));
+  if (pipe(root_ready_pipe) != 0) {
+    pr_warning("root child: pipe(root_ready_pipe) failed errno=%d\n", errno);
+    fsync(STDERR_FILENO);
+    munmap(root_shared, sizeof(*root_shared));
+    root_shared = NULL;
+    return 0;
+  }
 
-  root_child_pid = SYSCHK(fork());
+  root_child_pid = fork();
+  if (root_child_pid < 0) {
+    pr_warning("root child: fork() failed errno=%d — cannot spawn\n", errno);
+    fsync(STDERR_FILENO);
+    close(root_ready_pipe[0]);
+    close(root_ready_pipe[1]);
+    root_ready_pipe[0] = root_ready_pipe[1] = -1;
+    root_child_pid = -1;
+    return 0;
+  }
   if (root_child_pid == 0) {
     close(root_ready_pipe[0]);
 
     prctl(PR_SET_NAME, "ll_root_child");
     char ready = 1;
-    SYSCHK(write(root_ready_pipe[1], &ready, sizeof(ready)));
+    /*
+     * CHILD. A write failure here means the parent will never see "ready" and
+     * will fail the spawn by itself; the child must simply die quietly with
+     * _exit (never pr_error's exit(), which would run the parent's atexit
+     * handlers in a forked child).
+     */
+    if (write(root_ready_pipe[1], &ready, sizeof(ready)) !=
+        (ssize_t)sizeof(ready)) {
+      _exit(3);
+    }
 
     for (int i = 0; i < 20000; i++) {
       if (atomic_load(&root_shared->go)) {
@@ -93,17 +154,65 @@ int spawn_root_child(void) {
         (void)write(kf, "0\n", 2);
         close(kf);
       }
-      /* SIGALRM guard: a wedged kallsyms read must not stall the child */
+      /*
+       * AUDIT H-0d (round 2, 2026-12-05): a SIG_IGN'd SIGALRM does NOT
+       * interrupt a blocked read(), so the old "guard" could never fire and a
+       * wedged kallsyms seq_file would park this child in D state forever.
+       * Install a real handler (no SA_RESTART) so the read returns EINTR.
+       */
       struct sigaction sa_old, sa_new;
       memset(&sa_new, 0, sizeof(sa_new));
-      sa_new.sa_handler = SIG_IGN;
+      sa_new.sa_handler = kallsyms_alarm_handler;
       sigemptyset(&sa_new.sa_mask);
-      sa_new.sa_flags = 0;
+      sa_new.sa_flags = 0; /* no SA_RESTART: we want EINTR */
       sigaction(SIGALRM, &sa_new, &sa_old);
+      g_kallsyms_timed_out = 0;
       alarm(20);
       int ksfd = open("/proc/kallsyms", O_RDONLY | O_CLOEXEC);
+      /*
+       * AUDIT A-11 (round 25, 2026-12-12): this open used to be
+       * O_WRONLY|O_CREAT|O_TRUNC with no O_NOFOLLOW, and the writer is this
+       * child AFTER its cred has been patched to uid 0 with full caps and
+       * after SELinux has been set permissive. /data/local/tmp is a
+       * shell:shell 0771 shell_data_file directory, so any shell-uid process
+       * could pre-plant /data/local/tmp/ksyms.txt as a symlink and have this
+       * root-credentialled write follow it — an arbitrary-file overwrite of up
+       * to 8 MB of kallsyms text with SELinux off.
+       *
+       * umh_root.c's create_script_exclusive() already uses O_EXCL|O_NOFOLLOW
+       * for exactly this reason; the kallsyms dump was the one path that did
+       * not. Unlink-then-O_EXCL|O_NOFOLLOW closes the symlink vector (a
+       * hostile file at the path makes the create fail, after which we simply
+       * skip the dump instead of writing into it), and 0600 keeps the
+       * kernel-address content out of other processes' reach while it exists.
+       * The launcher removes the file at the end of every run.
+       */
+      unlink("/data/local/tmp/ksyms.txt");
       int dumpfd = open("/data/local/tmp/ksyms.txt",
-                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0600);
+      if (dumpfd >= 0) {
+        /* O_EXCL|O_NOFOLLOW guarantee we created it, but verify anyway: we
+         * hold the fd (not the path), so fstat cannot be raced. The child's
+         * cred has already been patched (uid==0 and fsuid==0 — see
+         * patch_cred_identity's 32-byte write at CRED_UID_OFF), so the file we
+         * created must be root-owned. */
+        struct stat dst;
+        memset(&dst, 0, sizeof(dst));
+        if (fstat(dumpfd, &dst) != 0) {
+          pr_warning("root child: kallsyms dump fstat failed errno=%d — "
+                     "skipping dump\n", errno);
+          close(dumpfd);
+          dumpfd = -1;
+        } else if (!S_ISREG(dst.st_mode) || dst.st_uid != 0) {
+          pr_warning("root child: refusing kallsyms dump target "
+                     "(mode=%06o uid=%u)\n",
+                     (unsigned)dst.st_mode, (unsigned)dst.st_uid);
+          close(dumpfd);
+          dumpfd = -1;
+          unlink("/data/local/tmp/ksyms.txt");
+        }
+      }
       if (ksfd >= 0) {
         /* 8MB cap: oplus hook arrays live in .data (later in the seq_file;
          * 2MB only covers core text — run149 missed them). */
@@ -276,7 +385,32 @@ int spawn_root_child(void) {
               port = (uint16_t)p;
             }
           }
-          magica_enable_adb_root(port);
+          /*
+           * AUDIT H (2026-12-05): adb-root leaves ro.debuggable=1 /
+           * ro.adb.secure=0 and a world-readable property area behind, which
+           * root.c's own comment calls the loudest ColorOS tamper signal.
+           * magica_post_cleanup() existed but was never called — schedule it
+           * now (it restores the two props and restarts adbd) unless the
+           * operator explicitly wants adb-root to persist.
+           */
+          int adb_ok = magica_enable_adb_root(port);
+          pr_info("root child: adb-root result=%d port=%u\n", adb_ok, port);
+          fsync(STDERR_FILENO);
+          {
+            char *keep = getenv("GHOSTLOCK_KEEP_ADB_ROOT");
+            report.adb_root_cleaned = 0;
+            if (keep && keep[0] == '1') {
+              pr_warning("root child: GHOSTLOCK_KEEP_ADB_ROOT=1 — leaving "
+                         "ro.debuggable=1 / ro.adb.secure=0 in place\n");
+            } else if (magica_post_cleanup()) {
+              report.adb_root_cleaned = 1;
+              pr_info("root child: adb-root props restored (post cleanup)\n");
+            } else {
+              pr_warning("root child: adb-root post cleanup FAILED — "
+                         "ro.debuggable may stay 1\n");
+            }
+            fsync(STDERR_FILENO);
+          }
         } else {
           pr_info("root child: adb-root skipped (stealth default; "
                   "GHOSTLOCK_MAGICA_ADB=1 to enable)\n");
@@ -330,7 +464,15 @@ int spawn_root_child(void) {
           pr_info("root child: parked for soft reboot (fires after fops "
                   "restore)\n");
           fsync(STDERR_FILENO);
-          report.magica_done = 1;
+          /* AUDIT H-7: same weak-signal fix as the non-parked path. */
+          {
+            int ksu_live = ksu_module_present();
+            report.magica_done = (ko_ok && ksu_live) ? 1 : 0;
+            pr_info("root child: (parked) ksu load result=%d "
+                    "/proc/modules=%d magica_done=%d\n", ko_ok, ksu_live,
+                    report.magica_done);
+            fsync(STDERR_FILENO);
+          }
           root_shared->report = report;
           atomic_store(&root_shared->done, 1);
           for (int i = 0; i < 120000; i++) {
@@ -364,7 +506,25 @@ int spawn_root_child(void) {
         pr_info("root child: soft reboot skipped (default off; "
                 "GHOSTLOCK_MAGICA_SOFT_REBOOT=1 to enable)\n");
         fsync(STDERR_FILENO);
-        report.magica_done = 1;
+        /*
+         * AUDIT H-7 (2026-12-05): magica_done used to be set unconditionally,
+         * so main.c printed "ROOT 成功" even when the KernelSU module never
+         * loaded. Bind it to the actual load result AND re-verify from
+         * /proc/modules, which is the authoritative signal (the whole point
+         * of the 2026-12-05 KSU-load fix in handoff §11.8).
+         */
+        {
+          int ksu_live = ksu_module_present();
+          report.magica_done = (ko_ok && ksu_live) ? 1 : 0;
+          pr_info("root child: ksu load result=%d /proc/modules=%d "
+                  "magica_done=%d\n", ko_ok, ksu_live, report.magica_done);
+          fsync(STDERR_FILENO);
+          if (ko_ok && !ksu_live) {
+            pr_warning("root child: init_module reported success but "
+                       "/proc/modules has no kernelsu — NOT counting as root\n");
+            fsync(STDERR_FILENO);
+          }
+        }
       }
     }
     root_shared->report = report;
@@ -377,6 +537,47 @@ int spawn_root_child(void) {
   char ready;
   ssize_t got = read(root_ready_pipe[0], &ready, sizeof(ready));
   return got == (ssize_t)sizeof(ready);
+}
+
+/*
+ * AUDIT H-7 (2026-12-05): authoritative check that the KernelSU module is
+ * actually live. `init_module() == 0` only means "some module was accepted";
+ * handoff §11.8 documents a whole run where the load was skipped silently
+ * while the exploit printed 【7/7 获取ROOT】成功. /proc/modules is the signal
+ * the operator discipline already trusts.
+ */
+static int ksu_module_present(void) {
+  /*
+   * AUDIT H-4 (round 2, 2026-12-05): this used to read /proc/modules ONCE into
+   * an 8 KiB buffer. seq_file caps a read at the requested size, and this SKU
+   * exposes ~50 KiB of modules, so a live kernelsu that sorted past the first
+   * chunk read as "no module" → magica_done=0 → the exploit printed ROOT 失败
+   * on a working run. Stream the whole file instead.
+   */
+  return proc_modules_has("kernelsu");
+}
+
+/*
+ * AUDIT C-4 (2026-12-05): validate an oplus hook-array slot before zeroing
+ * it. The address comes from a /proc/kallsyms text scan performed by the
+ * child, so treat it as untrusted:
+ *   - must be a kernel pointer inside the (KASLR-resolved) image span,
+ *   - must be 16-byte aligned (the array stride),
+ *   - kaslr must be resolved, otherwise the span test is meaningless.
+ * A wrong address here zeroes 8 bytes of arbitrary kernel .data and the
+ * kernel panics on oops.
+ */
+static int hook_slot_is_writable(uintptr_t slot) {
+  if (!kaslr_done || kaslr_base == 0) {
+    return 0;
+  }
+  if (!is_kernel_ptr(slot) || (slot & 0xf) != 0) {
+    return 0;
+  }
+  if (slot < kaslr_base || slot >= kaslr_base + SG_KIMAGE_SPAN) {
+    return 0;
+  }
+  return 1;
 }
 
 int collect_root_child(int fd) {
@@ -397,54 +598,172 @@ int collect_root_child(int fd) {
     }
     usleep(1000);
   }
+  /* AUDIT H-0d (round 2): function-scope so the final hooks_zeroed decision
+   * (below the if/else) can require BOTH arrays fully cleared. */
+  int pre_zeroed = 0;
+  int post_zeroed = 0;
   if (atomic_load(&root_shared->hooks_ready)) {
     uint64_t zero = 0;
+    uint64_t verify = 0;
     int zeroed = 0;
     /* AUDIT: 8 entries (oppo-unhook default entry_cnt), NOT 16 — zeroing
      * beyond the array corrupts adjacent kernel .data. */
+    /*
+     * AUDIT C-4 (2026-12-05): these addresses come from a text scan of
+     * /proc/kallsyms in the child and were used with NO validation. Zeroing
+     * 8 x 16 bytes at a wrong address destroys 128 bytes of kernel .data and
+     * panics on oops. Validate address class, 16-byte alignment and image
+     * span before every slot, and read back each write.
+     */
     if (root_shared->hooks_pre_addr) {
       for (int e = 0; e < 8; e++) {
         uintptr_t slot =
             (uintptr_t)root_shared->hooks_pre_addr + (uintptr_t)(e * 16);
+        if (!hook_slot_is_writable(slot)) {
+          pr_warning("root oplus pre-hook slot %d rejected @ %016llx "
+                     "(bad class/align/span) — aborting zeroing\n",
+                     e, (unsigned long long)slot);
+          fsync(STDERR_FILENO);
+          break;
+        }
         if (configfs_write_once(fd, slot, &zero, sizeof(zero)) ==
-            (ssize_t)sizeof(zero)) {
+                (ssize_t)sizeof(zero) &&
+            configfs_read_once(fd, slot, &verify, sizeof(verify)) ==
+                (ssize_t)sizeof(verify) &&
+            verify == 0) {
           zeroed++;
+        } else {
+          pr_warning("root oplus pre-hook slot %d write/readback failed "
+                     "@ %016llx\n", e, (unsigned long long)slot);
+          fsync(STDERR_FILENO);
         }
       }
       pr_info("root oplus pre-hook zeroed %d/8 @ %016llx\n", zeroed,
               (unsigned long long)root_shared->hooks_pre_addr);
       fsync(STDERR_FILENO);
+      pre_zeroed = zeroed;
+      if (zeroed != 8) {
+        pr_warning("root oplus pre-hook neutralization INCOMPLETE (%d/8)\n",
+                   zeroed);
+        fsync(STDERR_FILENO);
+      }
     }
     zeroed = 0;
     if (root_shared->hooks_post_addr) {
       for (int e = 0; e < 8; e++) {
         uintptr_t slot =
             (uintptr_t)root_shared->hooks_post_addr + (uintptr_t)(e * 16);
+        if (!hook_slot_is_writable(slot)) {
+          pr_warning("root oplus post-hook slot %d rejected @ %016llx "
+                     "(bad class/align/span) — aborting zeroing\n",
+                     e, (unsigned long long)slot);
+          fsync(STDERR_FILENO);
+          break;
+        }
         if (configfs_write_once(fd, slot, &zero, sizeof(zero)) ==
-            (ssize_t)sizeof(zero)) {
+                (ssize_t)sizeof(zero) &&
+            configfs_read_once(fd, slot, &verify, sizeof(verify)) ==
+                (ssize_t)sizeof(verify) &&
+            verify == 0) {
           zeroed++;
+        } else {
+          pr_warning("root oplus post-hook slot %d write/readback failed "
+                     "@ %016llx\n", e, (unsigned long long)slot);
+          fsync(STDERR_FILENO);
         }
       }
       pr_info("root oplus post-hook zeroed %d/8 @ %016llx\n", zeroed,
               (unsigned long long)root_shared->hooks_post_addr);
       fsync(STDERR_FILENO);
+      post_zeroed = zeroed;
+      if (zeroed != 8) {
+        pr_warning("root oplus post-hook neutralization INCOMPLETE (%d/8)\n",
+                   zeroed);
+        fsync(STDERR_FILENO);
+      }
     }
   } else {
     pr_warning("root child kallsyms scan timeout — proceeding WITHOUT "
                "oplus hook zeroing (tamper detection may fire)\n");
     fsync(STDERR_FILENO);
   }
-  atomic_store(&root_shared->hooks_zeroed, 1);
+  /*
+   * AUDIT H-0d (round 2, 2026-12-05): this used to be an unconditional
+   * `atomic_store(&root_shared->hooks_zeroed, 1)`, so the child went on to
+   * setuid(0) with every anti-root kprobe still live in two cases: the scan
+   * timed out, and the scan completed but found neither symbol (pre==post==0,
+   * both zeroing blocks skipped, not even a warning). Only report "zeroed"
+   * when we actually verified every slot of every array we found.
+   */
+  {
+    int all_ok = 0;
+    if (atomic_load(&root_shared->hooks_ready) && !g_kallsyms_timed_out) {
+      int want = 0, got = 0;
+      if (root_shared->hooks_pre_addr) {
+        want += 8;
+        got += pre_zeroed;
+      }
+      if (root_shared->hooks_post_addr) {
+        want += 8;
+        got += post_zeroed;
+      }
+      all_ok = (want > 0 && got == want);
+      if (want == 0) {
+        pr_warning("root child: neither oplus hook array was located — "
+                   "tamper detection may fire\n");
+        fsync(STDERR_FILENO);
+      } else if (got != want) {
+        pr_warning("root child: oplus hooks only %d/%d zeroed — tamper "
+                   "detection may fire\n", got, want);
+        fsync(STDERR_FILENO);
+      }
+    }
+    atomic_store(&root_shared->hooks_zeroed, all_ok ? 1 : 0);
+  }
 
-  /* child may run Magica stages (adb-root props, ko load, soft reboot) —
-   * allow up to 20s instead of 5s. */
-  for (int i = 0; i < 20000; i++) {
+  /*
+   * AUDIT A-12 (round 25, 2026-12-12): the child may run the Magica stages,
+   * and those are legitimately slower than the old 20 s ceiling:
+   *   magica_install_kernelsu_aso probe loop : 60 x 500 ms = 30 s
+   *   magica_try_load confirmation loop      : 60 x 100 ms ~=  6 s
+   *   adb-root props / prop-area chmod       :             ~1-2 s
+   * i.e. ~36-38 s worst case. Waiting only 20 s made the parent declare
+   * "ROOT failed" while the child was still working, then leave an orphaned
+   * root child running (and, with GHOSTLOCK_MAGICA_SOFT_REBOOT=1, additionally
+   * block in waitpid() for up to another 120 s).
+   *
+   * The budget must also fit the launcher: start.sh kills at 115 s, and the
+   * slide stage plus the FOPS route consume most of it before we get here, so
+   * this cannot simply be raised to cover the absolute worst case. 45 s covers
+   * the 36 s stage ceiling with margin while staying inside a run that reached
+   * this point; if it still times out we now kill the child instead of
+   * leaking it (see below).
+   */
+  for (int i = 0; i < 45000; i++) {
     if (atomic_load(&root_shared->done)) {
       break;
     }
     usleep(1000);
   }
   if (!atomic_load(&root_shared->done)) {
+    /*
+     * AUDIT A-12: do not leave a root-credentialled child behind after
+     * declaring failure — it may later load KSU / flip props / (with
+     * SOFT_REBOOT) kill zygote, all after the parent has restored misc.fops
+     * and reported failure. Kill and reap it.
+     */
+    if (root_child_pid > 0) {
+      pr_warning("root child: still running after 45s — killing pid=%d "
+                 "(reporting failure)\n", (int)root_child_pid);
+      fsync(STDERR_FILENO);
+      if (kill(root_child_pid, SIGKILL) != 0 && errno != ESRCH) {
+        pr_warning("root child: kill(%d) failed errno=%d\n",
+                   (int)root_child_pid, errno);
+      }
+      while (waitpid(root_child_pid, NULL, 0) < 0 && errno == EINTR) {
+        /* retry */
+      }
+    }
     return 0;
   }
 
@@ -712,7 +1031,22 @@ int install_android_root(int fd) {
   /* .data pages (selinux_state/blob/init_task) MUST use configfs: pipe
    * read of image pages panics on PKJ110 (crash right after spawn).
    * Slab objects (task/cred) use pipe (works after O_NONBLOCK fix). */
-  kernel_read_data(fd, selinux_addr, &selinux_before, sizeof(selinux_before));
+  /*
+   * AUDIT H-4 (2026-12-05): this read result used to be ignored. On failure
+   * selinux_before kept its 0xff initialiser, which is != 0, so the restore
+   * path later wrote 0xff into selinux_state — turning a deliberately
+   * permissive device into enforcing. Refuse to guess.
+   */
+  if (kernel_read_data(fd, selinux_addr, &selinux_before,
+                       sizeof(selinux_before)) !=
+      (ssize_t)sizeof(selinux_before)) {
+    pr_warning("root: cannot read selinux_state before patching (%d) — "
+               "aborting to avoid an unverified SELinux restore\n", errno);
+    fsync(STDERR_FILENO);
+    return 0;
+  }
+  pr_info("root selinux_before=%u\n", selinux_before);
+  fsync(STDERR_FILENO);
   {
     uint32_t blob = 0;
     if (kernel_read_data(fd, data_addr(SELINUX_BLOB_SIZES), &blob,
@@ -1017,8 +1351,28 @@ int install_android_root(int fd) {
         kernel_write_data(fd, selinux_addr, &enf, sizeof(enf));
     uint8_t chk = 0;
     kernel_read_data(fd, selinux_addr, &chk, sizeof(chk));
-    pr_info("root selinux restored %u (ret=%zd chk=%u)\n", selinux_before,
-            rr, chk);
+    /*
+     * AUDIT H-4 (2026-12-05): verify the restore actually landed instead of
+     * printing "restored" unconditionally.
+     */
+    if (rr != (ssize_t)sizeof(enf) || chk != enf) {
+      /*
+       * AUDIT N-1b (round 3, 2026-12-06): pr_error() here exits the process.
+       * install_android_root() only runs on the UMH-failure fallback, i.e.
+       * while *ashmem_misc.fops is STILL the fake table — try_cfi_stage()
+       * restores it only AFTER this function returns. Exiting here therefore
+       * left the kernel pointing at the sprayed page (dangling file_operations
+       * -> PANIC_ON_OOPS), which is strictly worse than a device left
+       * permissive. Warn and let the caller finish its verified restore.
+       */
+      pr_warning("root selinux RESTORE FAILED want=%u ret=%zd readback=%u — "
+                 "device left permissive (fops restore still pending, do not "
+                 "exit here)\n", enf, rr, chk);
+    } else {
+      pr_info("root selinux restored %u (ret=%zd chk=%u)\n", selinux_before,
+              rr, chk);
+    }
+    fsync(STDERR_FILENO);
     selinux_after = chk;
   } else if (want_soft_rb && selinux_after == 0) {
     pr_info("root selinux KEEP permissive for soft reboot (a.so parity)\n");
