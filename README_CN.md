@@ -95,9 +95,12 @@ adb shell
 cd /data/local/tmp && sh start.sh 1
 ```
 
-`start.sh 1` 是不重启的 PRELOAD 链；`sh start.sh` 不带参数会显示菜单。该脚本始终以
-详细模式运行（launcher 里无条件设了 `DEBUG=1`），因此日志是完整的；通过这个脚本没有
-「只输出标记」的模式。
+`start.sh 1` 是不重启的 PRELOAD 链；`sh start.sh` 不带参数会显示菜单。它只是便利
+封装，不是利用的必需环节——也可以直接调用载荷（见下）。封装的日志始终完整，因为它在
+内部固定设置了 `DEBUG=1`；想自己控制输出粒度就直接调用载荷。
+
+载荷的详细输出由 `DEBUG` 控制：不设它时 `pr_info` 的诊断信息被抑制，只打印步骤标记
+（`[+]`/`[-]`）和最终判定；设 `DEBUG=1` 则输出完整的逐步日志。
 
 **动任何东西之前先看判定。** `start.sh` 会在运行前快照
 `/proc/sys/kernel/random/boot_id`，结束后再检查一次：
@@ -111,12 +114,22 @@ cd /data/local/tmp && sh start.sh 1
 活着的 root 会话是手动修复的唯一机会（趁 root 还在时调用 `restore_slide_boot_id()`）。
 否则重启，`boot_id` 会重新生成。见下方清理。
 
-不想用封装脚本时可直接调用：
+### 直接调用
+
+封装是可选的。自己调用载荷即可控制环境，包括是否设置 `DEBUG`：
 
 ```bash
 cd /data/local/tmp
+
+# 简洁：只输出步骤标记与判定
 GHOSTLOCK_MAGICA=1 LD_PRELOAD=./gl-aso.so timeout 115 /system/bin/true
+
+# 详细：完整的逐步诊断
+GHOSTLOCK_MAGICA=1 DEBUG=1 LD_PRELOAD=./gl-aso.so timeout 115 /system/bin/true
 ```
+
+直接调用会跳过封装的 `boot_id` 快照与健康检查，所以在意这层保护的话请自行在运行前后
+抓取 `/proc/sys/kernel/random/boot_id`。
 
 ### 退出码
 
@@ -147,7 +160,8 @@ arb-write 可用，只能靠重启恢复。**切勿 `rmmod kernelsu`**，会 pan
 
 ### 环境变量
 
-多数情况只需要 `GHOSTLOCK_MAGICA=1`（排错再加 `DEBUG=1`）。
+载荷本身只需要 `GHOSTLOCK_MAGICA=1`；要完整的逐步诊断再加 `DEBUG=1`。注意 `start.sh`
+已经替你设好了 `DEBUG=1`，所以这只在直接调用载荷时才有意义。
 
 | 变量 | 作用 |
 |---|---|

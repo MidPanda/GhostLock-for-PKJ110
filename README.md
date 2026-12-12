@@ -106,8 +106,13 @@ cd /data/local/tmp && sh start.sh 1
 ```
 
 `start.sh 1` is the no-reboot PRELOAD chain; `sh start.sh` alone shows a menu.
-It always runs verbose (`DEBUG=1` is set unconditionally in the launcher), so
-the payload log is complete; there is no markers-only mode through this script.
+It is a convenience wrapper, not a required part of the exploit — the payload can
+be run directly (see below). The wrapper always sets `DEBUG=1`, so its log is
+complete; to control verbosity yourself, invoke the payload directly.
+
+Verbosity is gated on `DEBUG` in the payload: with it unset, `pr_info`
+diagnostics are suppressed and only step markers (`[+]`/`[-]`) and the final
+verdict are printed; with `DEBUG=1` you get the full per-step log.
 
 **Read the verdict before touching anything.** `start.sh` snapshots
 `/proc/sys/kernel/random/boot_id` before the run and re-checks it afterwards:
@@ -122,12 +127,24 @@ there is no automatic repair; a live root session is the only chance at a manual
 fix (`restore_slide_boot_id()` while root is up). Otherwise reboot, which
 regenerates it. See [Cleanup](#cleanup-mandatory-order).
 
-Direct invocation, if you don't want the wrapper:
+### Direct invocation
+
+The wrapper is optional. Run the payload yourself to control the environment,
+including whether `DEBUG` is set:
 
 ```bash
 cd /data/local/tmp
+
+# quiet: step markers and verdict only
 GHOSTLOCK_MAGICA=1 LD_PRELOAD=./gl-aso.so timeout 115 /system/bin/true
+
+# verbose: full per-step diagnostics
+GHOSTLOCK_MAGICA=1 DEBUG=1 LD_PRELOAD=./gl-aso.so timeout 115 /system/bin/true
 ```
+
+Running it directly skips the wrapper's `boot_id` snapshot and health check, so
+capture `/proc/sys/kernel/random/boot_id` yourself before and after if you want
+the same safety net.
 
 ### Exit codes
 
@@ -161,7 +178,9 @@ only recovery. Do **not** `rmmod kernelsu`; that panics.
 
 ### Environment variables
 
-Most runs need only `GHOSTLOCK_MAGICA=1` (and `DEBUG=1` to diagnose).
+The payload itself needs only `GHOSTLOCK_MAGICA=1`; add `DEBUG=1` for full
+per-step diagnostics. Note that `start.sh` already sets `DEBUG=1` for you, so this
+only matters when invoking the payload directly.
 
 | Variable | Effect |
 |---|---|
