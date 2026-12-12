@@ -40,19 +40,54 @@ static int path_is_mounted(const char *path) {
     return 0;
   }
 
-  char mounts[16384];
-  ssize_t n = read(fd, mounts, sizeof(mounts) - 1);
+  /*
+   * AUDIT M (2026-12-05): two problems with the old substring search
+   *   (a) `strstr(mounts, " <path> ")` also matches the SOURCE field, so a
+   *       bind mount whose source is our target reported "already mounted"
+   *       and we skipped creating the tmpfs, then failed to write into the
+   *       read-only /apex path.
+   *   (b) a single read() silently truncates /proc/mounts (>16 KiB is normal
+   *       on Android 15/16 with many APEXes).
+   * Read the whole file and compare the MOUNT POINT field exactly.
+   */
+  static char mounts[65536];
+  size_t len = 0;
+  while (len < sizeof(mounts) - 1) {
+    ssize_t n = read(fd, mounts + len, sizeof(mounts) - 1 - len);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      break;
+    }
+    len += (size_t)n;
+  }
   int saved_errno = errno;
   close(fd);
-  if (n <= 0) {
+  if (len == 0) {
     errno = saved_errno;
     return 0;
   }
-  mounts[n] = 0;
+  mounts[len] = '\0';
 
-  char needle[512];
-  snprintf(needle, sizeof(needle), " %s ", path);
-  return strstr(mounts, needle) != NULL;
+  size_t want = strlen(path);
+  const char *p = mounts;
+  while (p && *p) {
+    const char *eol = strchr(p, '\n');
+    size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
+    /* Field 1 = source, field 2 = mount point. Skip the source, then compare
+     * the mount point exactly (it is terminated by a space). */
+    const char *sp1 = memchr(p, ' ', line_len);
+    if (sp1) {
+      const char *mp = sp1 + 1;
+      size_t rest = line_len - (size_t)(mp - p);
+      if (rest > want && memcmp(mp, path, want) == 0 && mp[want] == ' ') {
+        return 1;
+      }
+    }
+    p = eol ? eol + 1 : NULL;
+  }
+  return 0;
 }
 
 static int ensure_su_mount(void) {
@@ -123,12 +158,32 @@ static int write_embedded_su(void) {
   return write_embedded_su_file(SU_DST_DIR, SU_DST);
 }
 
+/*
+ * AUDIT H (2026-12-05): comm is fully attacker-controlled via
+ * prctl(PR_SET_NAME), so matching "adbd" is NOT an identity check. We use it
+ * only as a cheap first filter; the real test is that /proc/<pid>/exe resolves
+ * to the adbd binary. Without this, any local process could nominate itself
+ * and get a root-owned su blob written into an attacker-controlled bind mount.
+ */
+static int pid_exe_is(pid_t pid, const char *want) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
+  char target[256];
+  ssize_t n = readlink(path, target, sizeof(target) - 1);
+  if (n <= 0) {
+    return 0;
+  }
+  target[n] = '\0';
+  return strstr(target, want) != NULL;
+}
+
 static pid_t find_adbd_pid(void) {
   DIR *dir = opendir("/proc");
   if (!dir) {
     return -1;
   }
 
+  pid_t fallback = -1;
   struct dirent *de;
   while ((de = readdir(dir)) != NULL) {
     char *end = NULL;
@@ -141,13 +196,25 @@ static pid_t find_adbd_pid(void) {
     snprintf(path, sizeof(path), "/proc/%ld/comm", pid_long);
     char comm[32];
     read_first_line(path, comm, sizeof(comm));
-    if (strcmp(comm, "adbd") == 0) {
+    if (strcmp(comm, "adbd") != 0) {
+      continue;
+    }
+    /* Verified identity: exe must be adbd itself. */
+    if (pid_exe_is((pid_t)pid_long, "/adbd")) {
       closedir(dir);
       return (pid_t)pid_long;
+    }
+    if (fallback < 0) {
+      fallback = (pid_t)pid_long;
     }
   }
 
   closedir(dir);
+  if (fallback > 0) {
+    pr_warning("preload: pid %d claims comm=adbd but /proc/%d/exe is not "
+               "adbd — REFUSING to setns into it\n", (int)fallback,
+               (int)fallback);
+  }
   return -1;
 }
 
