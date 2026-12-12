@@ -19,6 +19,14 @@ Thumbs.db
 desktop.ini
 *~
 
+# src/build and src/assets are Windows directory junctions to build/ and
+# assets/. Git does not understand junctions, so tracking them stored every
+# binary TWICE (336 KB of pure duplication) and, worse, the "both copies must
+# match" check in _verify_build.py was a tautology on Windows and vanished on
+# Linux. The real files live at build/ and assets/ and stay tracked there.
+src/build
+src/assets
+
 # KernelSU artifacts are NOT tracked: they are large prebuilt binaries
 # distributed by the upstream release (see docs/ksu-artifacts.md for the
 # SHA256 table). Grab them from the KernelSU release page instead.

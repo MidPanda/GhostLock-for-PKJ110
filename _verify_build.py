@@ -389,28 +389,30 @@ def main():
                         "pr_warning() so the rollback actually runs.")
                     break
 
-    # 7. Both copies of the built artifact must be identical (src/build is a
-    # junction to build/, but git tracks them separately — AUDIT N-6).
-    for rel in ("build/oppo-findx8ultra/bin/preload.so",
-                "src/build/oppo-findx8ultra/bin/preload.so"):
+    # 7. The built artifact must exist where the README says it does, and every
+    # binary that gets embedded into the .so must be present.
+    #
+    # NOTE: this check used to compare build/ against src/build/ and report
+    # "one was not regenerated" when they differed. That check could never
+    # FAIL for the right reason on a Windows checkout: src/build is a
+    # directory junction to build/, so both paths resolve to the same file and
+    # the comparison is a tautology. Worse, on a Linux clone the junction does
+    # not exist at all, so it degraded to a warning. src/build and src/assets
+    # are no longer tracked (they were duplicating every binary in the repo);
+    # the real requirement is that the one artifact and its embedded inputs
+    # are present and non-empty.
+    embedded = (
+        "assets/wallpaper.webp",
+        "build/embed/su_daemon_aarch64_pie",
+        "build/oppo-findx8ultra/bin/preload.so",
+    )
+    for rel in embedded:
         p = os.path.join(SRCDIR, rel)
         if not os.path.exists(p):
-            warnings.append(f"{rel} missing (build not present?)")
-    a = os.path.join(SRCDIR, "build/oppo-findx8ultra/bin/preload.so")
-    b = os.path.join(SRCDIR, "src/build/oppo-findx8ultra/bin/preload.so")
-    if os.path.exists(a) and os.path.exists(b):
-        import hashlib
-
-        def sha(path):
-            h = hashlib.sha256()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-            return h.hexdigest()
-
-        if sha(a) != sha(b):
-            failures.append("build/ and src/build/ artifacts differ — one was "
-                            "not regenerated (AUDIT N-6)")
+            failures.append(f"{rel} missing — the build needs it "
+                            f"(see README 'Build')")
+        elif os.path.getsize(p) == 0:
+            failures.append(f"{rel} is empty")
 
     # 8. AUDIT P-7 (round 4, 2026-12-12): no dirty-window function may emit
     # exit(). This is the check the previous three rounds' text heuristics
