@@ -66,12 +66,14 @@ Device side: see `verification/08-ksu-v3.3.1-sync.md`.
 
 ## Rollback
 
-> **Stale — the v3.3.0/v3.3.1 artifacts have been deleted.** The versioned
-> `.ko`/`ksud` files referenced below no longer exist in the workspace or on the
-> device, and the installed manager is v3.3.2. This section is kept as a record
-> of the upgrade procedure, not as a runnable rollback. See
-> [ksu-sync-v3.3.2.md](ksu-sync-v3.3.2.md#rollback) for why restoring the
-> binaries alone cannot downgrade KernelSU.
+> **The versioned artifacts referenced below are no longer in this workspace.**
+> They were removed once the v3.3.2 sync landed, because the standalone
+> `.ko`/`ksud` pair cannot downgrade a device whose manager APK is newer — only
+> the APK's embedded `libksud.so` determines what `late-load` installs. The
+> commands below are therefore a record of the procedure, not runnable as-is.
+> To roll a device back to v3.3.1 you need the **v3.3.1 manager APK**
+> (`versionCode=32680`); see
+> [ksu-sync-v3.3.2.md](ksu-sync-v3.3.2.md#rollback) for the full procedure.
 
 ```bash
 # repo

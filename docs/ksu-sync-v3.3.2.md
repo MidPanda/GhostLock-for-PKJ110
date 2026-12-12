@@ -89,27 +89,46 @@ adb shell 'chmod 755 /data/local/tmp/ksud; chmod 666 /data/local/tmp/kernelsu.ko
 
 ## Rollback
 
-The v3.3.1 device-side backups and host artifacts have been removed. A rollback
-to v3.3.1 is **not available** and would not work from artifacts alone even if
-they were restored:
+The v3.3.1 device-side backups and host artifacts have been removed from this
+workspace. Whether a rollback is still possible depends on what is available
+elsewhere:
 
-- `ksud late-load` loads the module embedded in the **manager APK's**
-  `libksud.so`, not the `.ko` on `/data/local/tmp`. The installed manager is
-  v3.3.2, so a v3.3.1 `ksud`/`.ko` pair would be overridden on the next
-  `late-load`.
-- Rolling back therefore requires a **v3.3.1 manager APK**, which is no longer
-  present locally or on the device. Without it the v3.3.1 binaries are dead
-  weight.
-- No v3.3.1 rollback was ever executed on hardware, so even with the APK the
-  procedure would be unverified.
+- **The `.ko` / `ksud` pair alone is never sufficient.** `ksud late-load` loads
+  the module embedded in the **manager APK's** `libksud.so`, not the `.ko` on
+  `/data/local/tmp`. With the v3.3.2 manager installed, a v3.3.1 `ksud`/`.ko`
+  pair would be overridden on the next `late-load`.
+- **A v3.3.1 manager APK is the actual prerequisite.** With that APK installed
+  (its `libksud.so` carries the v3.3.1 module), a rollback is a normal
+  `late-load` and does not need the standalone artifacts at all. Such an APK is
+  not present in this workspace or on the development device, which is why the
+  files were removed — but nothing here implies it cannot be obtained from the
+  KernelSU v3.3.1 release.
+- **Untested either way.** No v3.3.1 rollback has been executed on hardware, so
+  the procedure below is reconstructed from the upgrade steps rather than
+  verified.
 
 Both LKMs report the same vermagic
 (`6.6.127-4k-g46a034eca005-dirty SMP preempt mod_unload modversions aarch64`),
-so nothing about device compatibility depends on keeping v3.3.1.
+so device compatibility does not depend on which of the two is loaded.
 
-To go back to an older KernelSU, obtain that release's **manager APK** first and
-follow its own `late-load` procedure; restoring only the `.ko`/`ksud` pair is
-insufficient.
+### Procedure, if you have a v3.3.1 manager APK
+
+1. Install the v3.3.1 manager APK. Confirm
+   `dumpsys package me.weishu.kernelsu | grep versionCode` reports `32680`.
+2. Push that release's `ksud` and `.ko` if you also want the standalone
+   artifacts present (optional — the APK is what governs the load):
+
+   ```sh
+   adb push ksud-v3.3.1                      /data/local/tmp/ksud
+   adb push android15-6.6_kernelsu-v3.3.1.ko /data/local/tmp/kernelsu.ko
+   adb shell 'chmod 755 /data/local/tmp/ksud; chmod 666 /data/local/tmp/kernelsu.ko'
+   ```
+
+3. Reboot to drop the v3.3.2 module from memory, then let the exploit run its
+   normal `late-load`. Verify with `ksud debug version` (expect `32680`).
+
+Without the v3.3.1 APK, restoring only the `.ko`/`ksud` pair will not downgrade
+the loaded module.
 
 ## Not yet verified on hardware
 

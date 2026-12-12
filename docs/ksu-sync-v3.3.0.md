@@ -39,9 +39,12 @@ was already upstream-compatible and is unchanged.
 
 ## Rollback
 
-> **Stale — the v3.3.0/v3.2.0 artifacts have been deleted.** The files referenced
-> below no longer exist in the workspace. Kept as a record of the upgrade
-> procedure only.
+> **The versioned artifacts referenced below are no longer in this workspace.**
+> Kept as a record of the upgrade procedure. Downgrading a device whose manager
+> APK is newer additionally requires that release's manager APK
+> (`versionCode=32601` for v3.3.0) — the standalone `.ko`/`ksud` pair alone is
+> overridden on the next `late-load`. See
+> [ksu-sync-v3.3.2.md](ksu-sync-v3.3.2.md#rollback).
 
 ```bash
 # repo
