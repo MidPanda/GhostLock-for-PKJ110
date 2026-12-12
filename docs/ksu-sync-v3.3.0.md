@@ -39,6 +39,10 @@ was already upstream-compatible and is unchanged.
 
 ## Rollback
 
+> **Stale — the v3.3.0/v3.2.0 artifacts have been deleted.** The files referenced
+> below no longer exist in the workspace. Kept as a record of the upgrade
+> procedure only.
+
 ```bash
 # repo
 git revert <this-commit>            # or: git checkout <baseline> -- src/magica.c

@@ -66,6 +66,13 @@ Device side: see `verification/08-ksu-v3.3.1-sync.md`.
 
 ## Rollback
 
+> **Stale — the v3.3.0/v3.3.1 artifacts have been deleted.** The versioned
+> `.ko`/`ksud` files referenced below no longer exist in the workspace or on the
+> device, and the installed manager is v3.3.2. This section is kept as a record
+> of the upgrade procedure, not as a runnable rollback. See
+> [ksu-sync-v3.3.2.md](ksu-sync-v3.3.2.md#rollback) for why restoring the
+> binaries alone cannot downgrade KernelSU.
+
 ```bash
 # repo
 git revert <this-commit>
