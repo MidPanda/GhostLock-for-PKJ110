@@ -122,10 +122,13 @@ verdict are printed; with `DEBUG=1` you get the full per-step log.
 [*] boot_id OK [a0afc14a-8334-4da8-b561-2ef9efad363f]
 ```
 
-If you see `boot_id POLLUTED or MALFORMED`, **do not delete `su`/`ksud` yet** —
-there is no automatic repair; a live root session is the only chance at a manual
-fix (`restore_slide_boot_id()` while root is up). Otherwise reboot, which
-regenerates it. See [Cleanup](#cleanup-mandatory-order).
+If you see `boot_id POLLUTED or MALFORMED`, **do not delete `su`/`ksud` yet**.
+Repair needs the exploit's configfs arb-write, which is only reachable through a
+live KSU session — so the still-running `su` is the one window in which the
+polluted `boot_id` can be fixed without a reboot (the exploit retries the repair
+on its CFI path). If that window is gone, a **reboot** regenerates `boot_id`.
+Either way, confirm `boot_id` is healthy before removing the KSU userspace (see
+[Cleanup](#cleanup-mandatory-order)).
 
 ### Direct invocation
 
@@ -281,7 +284,9 @@ Real, current, unfixed. Listed so nobody assumes more robustness than exists.
    `configfs_write_once()`, which only works after `*ashmem_misc.fops` is
    hijacked — downstream of slide. What *was* fixed is that the failure is now
    **reported** (with a REBOOT instruction) instead of the process dying
-   silently while apps crash. Measured 2026-12-12: on the boot where slide failed
+   silently while apps crash. A live KSU session opened by the same run is the
+   only no-reboot repair window (see [Usage](#usage)); otherwise reboot.
+   Measured 2026-12-12: on the boot where slide failed
    (signature: `calls=0`, `last_sched_ret=-1`), the pre-fix binary corrupted
    `boot_id` and crashed 9 apps; the fixed binary left it intact with 0 crashes.
 

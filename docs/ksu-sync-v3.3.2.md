@@ -132,16 +132,21 @@ the loaded module.
 
 ## Hardware status
 
-The v3.3.2 artifacts were deployed and the chain has since been re-run on the
-device: it reaches the FOPS route, `su` yields `uid=0` with `context=u:r:ksu:s0`,
-and `/proc/modules` shows `kernelsu` live. `ksud debug version` reports `32767`.
+The artifacts were deployed and verified on the device during this sync: with
+the module loaded, `ksud debug version` reported `Kernel Version: 32767`, and the
+installed manager APK reports `versionCode=32767`. Both sides match what this
+repo ships.
 
-Two caveats from that run, both recorded in the README's known limitations:
+A note on the later A/B run (2026-12-12, after the dirty-window hardening, see
+the README changelog):
 
+- Root was obtained on that run — `su` gave `uid=0` with
+  `context=u:r:ksu:s0`, and `/proc/modules` showed `kernelsu` live — which also
+  exercises the v3.3.2 load path end to end.
 - The **slide stage failed** on that boot (`calls=0`, `last_sched_ret=-1`). This
-  is not a v3.3.2 regression — the pre-fix baseline fails identically on the same
-  boot — and root was still obtained through the FOPS route.
-- An earlier run in this same sync (2026-12-12 19:32) did fail in the slide stage
-  and polluted `boot_id`, requiring a reboot. That was the incident that
-  motivated the A-10 / dirty-window hardening; `slide.c` no longer has
-  executable `exit()` calls in the parent path.
+  is not a v3.3.2 regression: the pre-fix baseline fails identically on the same
+  boot, and root was still reached through the FOPS route.
+- An earlier run in this same sync (2026-12-12 19:32) failed in the slide stage
+  and polluted `boot_id`, requiring a reboot. That incident motivated the A-10 /
+  dirty-window hardening; `slide.c` no longer has executable `exit()` calls in
+  the parent path.

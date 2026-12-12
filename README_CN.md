@@ -110,9 +110,11 @@ cd /data/local/tmp && sh start.sh 1
 [*] boot_id OK [a0afc14a-8334-4da8-b561-2ef9efad363f]
 ```
 
-如果看到 `boot_id POLLUTED or MALFORMED`，**先不要删 `su`/`ksud`**——没有自动修复；
-活着的 root 会话是手动修复的唯一机会（趁 root 还在时调用 `restore_slide_boot_id()`）。
-否则重启，`boot_id` 会重新生成。见下方清理。
+如果看到 `boot_id POLLUTED or MALFORMED`，**先不要删 `su`/`ksud`**。修复需要载荷自己的
+configfs arb-write，而它只能通过活着的 KSU 会话触达——所以仍在运行的 `su` 是**无需重启**
+就能修好被污染 `boot_id` 的唯一窗口（载荷会在 CFI 路径上重试修复）。如果这个窗口已经
+错过，**重启**会重新生成 `boot_id`。无论哪种情况，都要在确认 `boot_id` 健康之后再移除
+KSU 用户态（见[清理](#清理顺序不可颠倒)）。
 
 ### 直接调用
 
@@ -252,8 +254,9 @@ tests/                主机侧单元测试（parser / stream 逻辑）
 2. **slide 失败仍可能污染 `boot_id`，且进程内无法修复。** 这是**能力边界**，不是
    疏忽：修复需要 `configfs_write_once()`，而它只在 `*ashmem_misc.fops` 被劫持后
    才有效——那一步在 slide 之后。已经修好的是：失败现在会被**明确报告**（附带重启
-   指引），而不是进程静默死亡、用户只看到应用闪退。2026-12-12 实测：在那次 slide
-   失败的开机上（失败特征是 `calls=0`、`last_sched_ret=-1`），修复前的二进制把
+   指引），而不是进程静默死亡、用户只看到应用闪退。同一次运行打开的 live KSU 会话是
+   唯一的免重启修复窗口（见[使用方法](#使用方法)）；否则就重启。2026-12-12 实测：在那次
+   slide 失败的开机上（失败特征是 `calls=0`、`last_sched_ret=-1`），修复前的二进制把
    `boot_id` 写坏并导致 9 个应用崩溃；修复后的二进制在同一条路径上 `boot_id` 完好、
    0 崩溃。
 
