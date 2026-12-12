@@ -308,81 +308,158 @@ Real, current, unfixed. Listed so nobody assumes more robustness than exists.
 
 ## Changelog
 
-The project carries no version tags; entries are grouped by the date of the
-commits that landed them, oldest last. Everything below is committed and pushed
-to `main` — there is no unreleased work in this tree.
+No version tags. Entries are by date, oldest last.
 
-### 2026-12-12 — security re-audit
+### 2026-12-12
 
-A pre-push audit of every source file found two critical defects in the "kernel
-left pointing at freed memory" class, plus several high/medium issues. All fixed
-and re-verified on hardware. Decisive evidence was a differential test on the
-same freshly-rebooted device and the same failing slide path: the old binary
-corrupted `boot_id` and crashed 9 apps; the new one left it intact with 0
-crashes, and still obtained root on a run where the FOPS route engaged.
+Audited every source file before pushing. Found two bugs that could leave the
+kernel holding a pointer to freed memory, plus a set of smaller ones. Fixed all
+of them and re-tested on the device.
 
-Highlights (full detail is in the project's audit records, kept outside this
-repo):
+The dirty-window bugs first. `dirty`, `cfi_dirty_seen` and `misc_fops_maybe_fake`
+were only set after the next `configfs_write_once` succeeded. If that write came
+back short — the 2 s SIGALRM `EINTR` path does this — execution reached `fail:`
+with every marker still clear. The restore block was skipped, the caller's
+`restore_real_fops_or_park()` returned early because its flag was 0, and the
+process exited with `*ashmem_misc.fops` still pointing at the sprayed page. The
+markers are now set the moment the hijack is observed. The consumer-active abort
+had the same problem: it broke out before loading the counters, so a write that
+had probably landed was routed as a miss with all flags clear. It marks dirty
+before breaking now.
 
-- **Dirty markers set on observation, not on next write success.** The markers
-  were only set after the following `configfs_write_once` succeeded, so a short
-  write (2 s SIGALRM `EINTR`) reached `fail:` with everything clear — restore
-  skipped, caller early-returned, process exited with fops still fake.
-- **Consumer-active abort marked dirty before breaking** instead of routing a
-  likely-landed store as a miss with every flag clear.
-- **Colour-bit-aware hijack compare** (`fake_fops|color` per `main.c`).
-- **`pipe.c` no longer exits in the window**: `make_pipe_object()` returns `int`,
-  failure releases what was opened and returns `(uintptr_t)-1`.
-- **Half-forged `pipe_buffer` blocked**: a short forge write now restores the
-  slot first, preventing a later `put_page()` on an unreferenced page.
-- **OOM paths return failure** instead of `exit()` — `prepare_ctxs()`,
-  `try_put_blob_*`, `clone_child()`.
-- **Root-safety**: `ksyms.txt` created `O_EXCL|O_NOFOLLOW` at 0600 and
-  `fstat`-checked (was a root-privileged symlink write in a 0771 dir); a
-  `libksud.so` under `/data/app` must be root/shell-owned and not
-  group/world-writable before being exec'd as root.
-- **SELinux restore also runs from a `TERM INT HUP` trap.** Restoring earlier
-  was rejected on purpose — it would run the Swordfish mitigation under
-  enforcing and break the app-crash fix.
-- **Success not declared from `execve` alone**: the root script's on-disk status
-  file is read back and reported honestly.
-- **Launcher no longer SIGKILLs a parked payload** (that panics a dirty device);
-  it sends SIGTERM, waits `GHOSTLOCK_KILL_AFTER_TERM` (30 s), then tells the
-  operator to reboot.
-- **Crash guard covers `SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE`**, not just
-  external signals; the park message is a compile-time literal because a SIGSEGV
-  handler must not call `strlen` on an untrusted stack.
-- **`boot_id` repair verdict is no longer shape-only** — requires a pre-leak
-  snapshot and a 36-byte match, and stopped preferring the KASLR-derived address.
-- **`root.c` child wait 20 s → 45 s** (its stages need ~36 s) and the child is
-  killed+reaped on timeout instead of orphaned.
-- **`slide.c`** handshakes are bounded and `slide_pselect_stack_copy()` returns
-  failure instead of exiting.
+The hijack comparison was an exact match against `fake_fops`, but the store is
+documented as `fake_fops|color`. The low two bits are masked off now.
 
-### 2026-12-12 — hardening + repo cleanup
+`make_pipe_object()` called `SYSCHK(pipe())`, which is `exit(-1)`, and it runs
+with the fake table installed. It returns `int`. On failure it releases what it
+opened and returns `(uintptr_t)-1`, which its callers already handle. A
+`-1`-guarded close helper keeps the next reset from closing stdin or closing a
+descriptor twice.
 
-KernelSU **v3.3.1 → v3.3.2 (32767)** sync, hardware-verified
-(`KERNEL_SU_UAPI_VERSION` 5 → 7 is inert for this loader; vermagic unchanged).
-Correctness work driven by on-device incidents where a failed run damaged
-`boot_id`: every `exit()` removed from the main flow (`main.c`: zero call sites),
-route-thread handshakes fixed to publish their flags, route wait 150 s → 90 s
-under the launcher's 115 s, primitives return failure instead of exiting,
-`tools/start.sh` added with a structural `boot_id` health gate. Tooling:
-`.gitattributes` pins line endings, a silent build failure in `_rebuild.bat`
-fixed (missing `call` before the clang wrapper), NDK path from the environment,
-`_verify_build.py`'s tautological artifact check replaced, and the `src/build` /
-`src/assets` junctions untracked (336 KB of duplicated binaries).
+A short forge write returned failure without putting the `pipe_buffer` back. A
+buffer with the new `page` and `len` but the old `ops` would then be released
+later as a `put_page()` on a page the pipe never referenced. Both forge sites
+restore the slot before returning.
 
-### 2026-09-25 — KernelSU v3.3.0 era
+Four OOM paths called `exit()` from inside the window: `prepare_ctxs()`,
+`try_put_blob_no_zeros()`, `try_put_blob_zero_at()` and `clone_child()`. They
+return failure now, and the groom loops in `prepare_kernel_page()` check it.
 
-KernelSU v3.3.0 (`32601`) sync and loader alignment.
+Two root-stage holes. `ksyms.txt` was created with `O_CREAT|O_TRUNC` and no
+`O_NOFOLLOW` in a 0771 directory, by a process that already had uid 0 and a
+permissive SELinux. A symlink planted by any shell-uid process turned that into
+an arbitrary-file overwrite. It is `O_EXCL|O_NOFOLLOW` at 0600 now, then
+`fstat`-checked on the held fd. Separately, a `libksud.so` found under
+`/data/app` was exec'd as root on the strength of its filename alone; it now has
+to be root- or shell-owned and not group/world-writable, the same bar the `.ko`
+path already used.
 
-### 2026-08-20 — initial import
+SELinux is restored from a `TERM INT HUP` trap as well as on the normal path, so
+an interrupted run cannot leave the device permissive. Restoring it earlier was
+rejected: the Swordfish mitigation that follows would then run under enforcing
+and the app-crash fix would break.
 
-First public tree; `boot_id` / `loggers` root-cause bisection and fix, chain
-stabilised. (The `perf`-based leak experiments were removed around this time —
-PRFM timing and perf IP sampling both proved unusable from a shell context, see
-the notes in `src/main.c`.)
+Success was being declared from `execve` alone. `install_umh_root()` returning 1
+proves the kernel forked `/system/bin/sh` and nothing more. The root script
+writes its own verdict to a status file; that file is read back now. It turned
+out a run that did obtain root wrote no `RESULT` line at all, so the old
+`【7/7 获取ROOT】成功` message was printing on a weak signal.
+
+`boot_id` repair accepted a value on shape alone — "parses as a version-4 UUID".
+It requires a pre-leak snapshot and a 36-byte match now, and reports unconfirmed
+otherwise. It also stopped preferring the KASLR-derived address, since the P0
+alias names the same bytes regardless of KASLR and depending on `kaslr_base`
+only added a way to get it wrong.
+
+`root.c` waited 20 s for a child whose own stages need about 36 s, then declared
+failure and left a root-credentialled process running. 45 s now, and the child
+is killed and reaped on timeout.
+
+`slide_pselect_stack_copy()` returns `-1` instead of exiting, and the
+inter-thread waits have deadlines so a dead peer fails the attempt quickly.
+
+Power. The exploit parks instead of exiting on several paths, so anything that
+spins keeps burning until reboot. Two poll loops used
+`__asm__ volatile("yield")`; on arm64 YIELD is a hint and does not deschedule,
+so a thread pinned to a core held that core at 100% for the idle part of every
+run and indefinitely once the process parked. They sleep now. Threads whose only
+observer had already returned went from `sleep(1)` to `sleep(30)`, cutting timer
+wakeups by 30x for the rest of uptime. The consumer thread is retired after the
+route instead of leaked. The pipe stage's helper child is capped at ~20 minutes;
+before, a failure path that missed the cleanup point left it asleep forever,
+holding tens of MB of `mm_struct` slab plus memfds and waking every 60 s.
+
+Build and repo. `.gitattributes` pins line endings, `*.bat` stays CRLF for
+`cmd.exe`. `_rebuild.bat` invoked the clang `.cmd` wrapper without `call`, so
+`cmd.exe` never returned and a broken build looked like a success; fixed. The
+NDK path comes from `ANDROID_NDK_HOME` / `NDK_ROOT` / `NDK` instead of being
+hardcoded. `_verify_build.py`'s "both artifact copies match" check was a
+tautology on Windows, because the second path was a junction to the first, and
+it silently disappeared on Linux; replaced with checks that fail. Stopped
+tracking the `src/build` and `src/assets` junctions, which stored every binary
+twice. `tools/start.sh` added with a structural `boot_id` check; its timeout
+path no longer SIGKILLs a parked payload. Added the
+`tests/magica-line-stream` harness.
+
+KernelSU v3.3.1 → v3.3.2 (32767), verified on the device.
+`KERNEL_SU_UAPI_VERSION` went 5 → 7, which this loader never reads. vermagic is
+unchanged.
+
+### 2026-12-06
+
+UMH phase markers. A device run wrote "script enter" and then nothing, while KSU
+did load — the kernel UMH stdout goes nowhere, so the status file was the only
+place to look. The script now appends a line before and after each blocking
+step.
+
+Rollback ordering. `pr_error()` never returns, so failure paths exited before
+the dangling fake `work_struct` could be unlinked. Rollback runs first now and
+the process parks instead of exiting.
+
+### 2026-12-05
+
+Secureguard hook scan. The loop advanced by the full chunk but only examined
+`off + 0x90 <= n`, so structs starting in the last 0x88 bytes of a chunk were
+never looked at — a deterministic ~5% blind spot, and one reason different runs
+reported different kretprobe counts.
+
+The "unregistered hook" test only required the pointers to look like module
+text, so a plain `{fn,fn}` pair in a module's `.data` could be read as a
+kretprobe and zeroed. It requires the complete unregistered shape now.
+
+`proc_modules_has()` reads all of `/proc/modules`. A single 8 KiB read truncated
+on a device with many modules and produced a false "KSU not loaded".
+
+Route/consumer handshake ordering (C-1..C-6). The pselect payload is re-armed
+only after the replacement page exists, and the consumer's `sched_setattr` is
+waited on before the counters are read. Without that, a landed write is routed
+as a miss and the retry frees a page the consumer is still walking.
+
+### 2026-09-25
+
+KernelSU v3.3.0 (32601) sync and loader alignment. Artifact provenance added
+under `docs/`.
+
+### 2026-08-20
+
+First public tree.
+
+Dropped the PRFM timing scan and the perf IP-sampling leak. PRFM is an async
+hint, and the PKJ110 shell has no `CAP_PERFMON`, so `perf_event_open` always
+returns `EACCES`. Neither worked once.
+
+Wrote down the fork-safety rule that everything later depends on: the process
+must not exit while `*ashmem_misc.fops` is fake. Plenty of later work is just
+applying it.
+
+Bisected `boot_id` / `loggers`. The hybrid UUID — low half near fake KIMAGE, high
+half the p0 of `bootid_data` — identified the GhostLock write and pointed at
+`loggers[1]` as the slot that needs repairing.
+
+### 2026-07-23
+
+Crash triage of the hybrid-UUID corruption, and the baseline device facts the
+leak and repair code builds on (KIMAGE class bits, p0 physmap aliasing).
 
 ## Safety notes
 

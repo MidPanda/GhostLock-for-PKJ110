@@ -275,67 +275,129 @@ tests/                主机侧单元测试（parser / stream 逻辑）
 
 ## 更新日志
 
-本项目不打版本标签，条目按提交所落的日期分组，越旧越靠后。以下内容**全部已提交并推送
-到 `main`**，本仓库没有未发布的工作。
+不打版本标签，按日期分组，越旧越靠后。
 
-### 2026-12-12 — 推送前安全复审
+### 2026-12-12
 
-对全部源码做了一轮完整审计，发现**两个严重缺陷**（都属于「内核仍指向已释放内存」这
-一类），另有若干高危/中危问题；全部已修复并在真机上复验。决定性证据是一组对照实验：
-同一台刚重启的设备、同一条失败的 slide 路径，旧二进制把 `boot_id` 写坏并导致 9 个
-应用崩溃，新二进制 `boot_id` 完好、0 崩溃，且在 FOPS 路由接上的那次运行中依然拿到了
-root。
+推送前把全部源码审了一遍。找到两个会让内核握着已释放内存指针的 bug，外加一批小问题。
+都修了，并在真机上重新测过。
 
-要点（完整记录保存在本仓库之外的审计档案中）：
+先说脏窗口那两个。`dirty`、`cfi_dirty_seen`、`misc_fops_maybe_fake` 原本要等下一次
+`configfs_write_once` 成功才置位。可那次写有可能短写——2 秒 SIGALRM 的 `EINTR` 路径
+就会——这时所有标记还是 0，代码走到 `fail:`，恢复块被跳过，调用方的
+`restore_real_fops_or_park()` 因为标志为 0 直接返回，进程退出时
+`*ashmem_misc.fops` 还指着喷射页。现在改成观察到劫持的那一刻就置位。
+consumer 活跃时中止有同样的问题：它在读计数器之前就 break，于是一次大概已经落地的
+写被当成未命中、所有标志为 0。现在先标脏再 break。
 
-- **脏标记改为「观察到即置位」**，而不是等下一次写成功。原本要等随后的
-  `configfs_write_once` 成功才置位，于是短写（2 秒 SIGALRM `EINTR`）会带着全部标记为 0
-  走到 `fail:`——恢复被跳过、调用方直接 return、进程带着假 fops 退出。
-- **consumer 活跃时先标脏再 break**，不再把「很可能已落地」的写当成未命中且所有标志
-  为 0。
-- **劫持判断考虑颜色位**（`main.c` 记录的写入值是 `fake_fops|color`）。
-- **`pipe.c` 不再在窗口内退出**：`make_pipe_object()` 返回 `int`，失败时释放已开对象
-  并返回 `(uintptr_t)-1`。
-- **阻断半伪造的 `pipe_buffer`**：伪造写短写时先还原槽位，避免之后对未被引用的页
-  `put_page()`。
-- **OOM 路径改为返回失败**而不是 `exit()`——`prepare_ctxs()`、`try_put_blob_*`、
-  `clone_child()`。
-- **提权安全**：`ksyms.txt` 改为 `O_EXCL|O_NOFOLLOW` + 0600 并用 `fstat` 校验（此前
-  0771 目录里的符号链接可把这次 root 写入变成任意文件覆盖）；`/data/app` 下的
-  `libksud.so` 必须属于 root 或 shell、且不可被组/其他用户写入，才会被以 root 执行。
-- **SELinux 恢复增加 `TERM INT HUP` trap。** 明确**拒绝**了更早恢复的方案——那会让后续
-  Swordfish 缓解措施在 enforcing 下运行，破坏应用防崩溃修复。
-- **成功不再仅凭 `execve` 判定**：会读回 root 脚本写在磁盘上的状态文件并如实报告。
-- **launcher 不再 SIGKILL 驻留的载荷**（强杀会 panic 脏设备）：改为发 SIGTERM、等待
-  `GHOSTLOCK_KILL_AFTER_TERM`（默认 30 秒），之后提示操作者重启。
-- **崩溃守护补齐 `SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE`**，不再只覆盖外部信号；驻留
-  提示改为编译期字面量，因为 SIGSEGV handler 不能对不可信的栈调用 `strlen`。
-- **`boot_id` 修复判定不再只看形状**——必须有运行前快照且 36 字节完全匹配，并且不再
-  优先使用 KASLR 派生地址。
-- **`root.c` 子进程等待 20 秒 → 45 秒**（其自身阶段约需 36 秒），超时则 SIGKILL 并
-  回收，而不是遗留孤儿。
-- **`slide.c`** 握手加上限，`slide_pselect_stack_copy()` 返回失败而非退出。
+劫持判断原来拿 `pre_fops != fake_fops` 精确比较，但写入值文档里写的是
+`fake_fops|color`。现在屏蔽低两位。
 
-### 2026-12-12 — 加固 + 仓库整理
+`make_pipe_object()` 用的是 `SYSCHK(pipe())`，也就是 `exit(-1)`，而它在假 fops 表已经
+装上的时候运行。改成返回 `int`，失败时释放已开的对象并返回 `(uintptr_t)-1`——调用方
+本来就在处理这个返回值。另加了一个 `-1` 守卫的关闭函数，免得下一次 reset 关掉 stdin
+或者把同一个 fd 关两次。
 
-KernelSU **v3.3.1 → v3.3.2（32767）** 同步，已真机验证（`KERNEL_SU_UAPI_VERSION`
-5 → 7 对本加载器无影响；vermagic 未变）。起因是真机事故（失败的运行损坏 `boot_id`）
-的正确性改造：主流程 `exit()` 全部移除（`main.c` 可执行调用点：0）、路由线程握手改为
-发布同伴依赖的标志、路由等待 150 秒 → 90 秒（低于 launcher 的 115 秒）、原语改为返回
-失败而非退出、新增 `tools/start.sh` 及结构化 `boot_id` 健康检查。工具链：`.gitattributes`
-固定换行、修复 `_rebuild.bat` 的静默构建失败（clang `.cmd` 包装器前缺少 `call`）、NDK
-路径改为读环境变量、替换 `_verify_build.py` 里恒真的产物检查、取消跟踪
-`src/build` / `src/assets` 两个 junction（336 KB 重复二进制）。
+伪造写短写时直接返回失败，没有把 `pipe_buffer` 放回去。一个 `page` 和 `len` 是新的、
+`ops` 还是旧的缓冲区，之后会被当成正常缓冲释放，对 pipe 从没引用过的页做
+`put_page()`。两个伪造点现在都先还原槽位再返回。
 
-### 2026-09-25 — KernelSU v3.3.0 时期
+四个 OOM 路径在窗口内调了 `exit()`：`prepare_ctxs()`、`try_put_blob_no_zeros()`、
+`try_put_blob_zero_at()`、`clone_child()`。现在返回失败，并且
+`prepare_kernel_page()` 里的 groom 循环会检查它。
 
-KernelSU v3.3.0（`32601`）同步与加载器对齐。
+提权阶段两个洞。`ksyms.txt` 原来用 `O_CREAT|O_TRUNC` 打开，没有 `O_NOFOLLOW`，目录
+是 0771，而写它的进程此时已经是 uid 0 且 SELinux 处于 permissive。任何 shell uid 的
+进程预先放个符号链接，这就是一次任意文件覆盖。现在用 `O_EXCL|O_NOFOLLOW` 以 0600
+创建，再在已持有的 fd 上 `fstat` 校验。另一个是 `/data/app` 下找到的 `libksud.so`，
+原来光凭文件名就以 root 执行；现在要求属主是 root 或 shell、且不能被组/其他用户写，
+跟 `.ko` 路径早就有的标准一致。
 
-### 2026-08-20 — 初始导入
+SELinux 除正常路径外也从 `TERM INT HUP` 的 trap 里恢复，中断的运行不会把设备留在
+permissive。没有选择更早恢复：那样后面的 Swordfish 缓解会在 enforcing 下跑，应用的
+防崩溃修复就废了。
 
-首个公开的代码树；`boot_id` / `loggers` 根因二分定位与修复，链路稳定下来。（基于 `perf`
-的泄漏实验大约在这段时间被移除——PRFM 时序与 perf IP 采样在 shell 上下文里都不可用，
-详见 `src/main.c` 中的说明。）
+成功判定原来只看 `execve`。`install_umh_root()` 返回 1 只能证明内核 fork 了
+`/system/bin/sh`，仅此而已。root 脚本会把自己的结论写进状态文件，现在会读回来。
+实测发现有一次确实拿到了 root 的运行，脚本**根本没写** `RESULT` 行——也就是说旧那句
+`【7/7 获取ROOT】成功` 一直是在弱信号上打印的。
+
+`boot_id` 修复原来只看形状，只要“能解析成一个 version-4 UUID”就认。现在必须有运行前
+快照且 36 字节完全匹配，否则报未确认。同时不再优先用 KASLR 派生地址——P0 别名跟
+KASLR 无关，指向的是同一批字节，依赖 `kaslr_base` 只是多了一条出错的路。
+
+`root.c` 只等子进程 20 秒，而它自己的阶段需要约 36 秒，于是判失败并留下一个持 root
+的进程在跑。改成 45 秒，超时就 kill 并回收。
+
+`slide_pselect_stack_copy()` 改成返回 `-1` 而不是退出；线程间的等待加了截止时间，
+同伴已经死了的时候能快速失败。
+
+功耗。这个利用在多条路径上选择驻留而不是退出，所以任何自旋都会一直烧到重启。两个轮询
+循环用的是 `__asm__ volatile("yield")`；arm64 上 YIELD 只是提示、不会让出 CPU，绑定到
+某个核的线程会把那个核打到 100%——每次运行的空闲段如此，进程一旦驻留就无限期如此。
+改成 sleep。唯一观察者已经返回的线程从 `sleep(1)` 改成 `sleep(30)`，剩余开机时间的
+定时唤醒降到 1/30。consumer 线程在路由结束后回收，不再泄漏。pipe 阶段的辅助子进程
+上限设成约 20 分钟；在此之前，任何错过清理点的失败路径都会让它永久睡下去，占着几十 MB
+的 `mm_struct` slab 和 memfd，每 60 秒醒一次。
+
+构建和仓库。`.gitattributes` 固定换行，`*.bat` 保持 CRLF 给 `cmd.exe` 用。
+`_rebuild.bat` 调 clang 的 `.cmd` 包装器时少了 `call`，`cmd.exe` 不返回，坏掉的构建
+看起来像成功；已修。NDK 路径改成读 `ANDROID_NDK_HOME` / `NDK_ROOT` / `NDK`，不再
+硬编码。`_verify_build.py` 里“两份产物一致”那个检查在 Windows 上是恒真的（第二个
+路径是指向第一个的 junction），在 Linux 上又直接消失；换成真正会失败的检查。取消跟踪
+`src/build` 和 `src/assets` 两个 junction，它们让每个二进制存了两份。新增
+`tools/start.sh`，带结构化的 `boot_id` 检查，超时路径不再 SIGKILL 驻留的载荷。新增
+`tests/magica-line-stream` 测试。
+
+KernelSU v3.3.1 → v3.3.2（32767），已真机验证。`KERNEL_SU_UAPI_VERSION` 从 5 变成
+7，这个加载器从不读它。vermagic 没变。
+
+### 2026-12-06
+
+UMH 阶段标记。真机上出现过脚本写了 "script enter" 之后再无输出、而 KSU 确实加载成功的
+情况——内核 UMH 的 stdout 无处可去，状态文件是唯一能看的地方。现在脚本在每个阻塞步骤
+前后各追加一行。
+
+回滚顺序。`pr_error()` 永不返回，所以失败路径会在悬空的伪造 `work_struct` 被摘链之前
+就退出。现在先回滚，然后驻留而不是退出。
+
+### 2026-12-05
+
+secureguard hook 扫描。循环按整块前进，却只检查 `off + 0x90 <= n`，于是每块最后
+0x88 字节内起始的结构体从来没被看过——确定性的大约 5% 盲区，也是不同运行报出不同
+kretprobe 数的原因之一。
+
+“未注册 hook”的判定原来只要求指针看起来像模块代码，模块 `.data` 里一个普通的
+`{fn,fn}` 对子就可能被当成 kretprobe 清零。现在要求完整的未注册形状。
+
+`proc_modules_has()` 现在读整个 `/proc/modules`。单次 8 KiB 读在模块多的设备上会截断，
+产生“KSU 未加载”的误判。
+
+路由/consumer 的握手顺序（C-1..C-6）。只有替换页就位后才重新装填 pselect 载荷，并且
+在读计数器前等 consumer 的 `sched_setattr` 结束。否则已经落地的写会被判成未命中，重试
+时又释放了 consumer 还在遍历的页。
+
+### 2026-09-25
+
+KernelSU v3.3.0（32601）同步与加载器对齐。产物溯源补在 `docs/` 下。
+
+### 2026-08-20
+
+首个公开代码树。
+
+去掉了 PRFM 时序扫描和 perf IP 采样泄漏。PRFM 是异步提示，而 PKJ110 的 shell 没有
+`CAP_PERFMON`，`perf_event_open` 恒返回 `EACCES`。两者一次都没成功过。
+
+写下了后来一切都依赖的 fork 安全规则：`*ashmem_misc.fops` 是假的时候，进程绝不能退出。
+后面不少工作其实就是在落实这一条。
+
+二分定位了 `boot_id` / `loggers`。混合 UUID——低半部接近 fake KIMAGE，高半部是
+`bootid_data` 的 p0——确定了 GhostLock 的写，也指出需要修的是 `loggers[1]` 那个槽。
+
+### 2026-07-23
+
+混合 UUID 损坏的崩溃归因，以及泄漏和修复代码所依赖的基础设备事实（KIMAGE 类位、
+p0 physmap 别名）。
 
 ## 安全说明
 
