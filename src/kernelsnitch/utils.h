@@ -24,8 +24,13 @@
 #endif
 
 #ifndef HIDEMINMAX
-#define MAX(X,Y) (((X) > (Y)) ? (X) : (Y))
-#define MIN(X,Y) (((X) < (Y)) ? (X) : (Y))
+/* AUDIT R42: inline functions evaluate each argument exactly once (a macro
+ * with (X) (Y) evaluated X/Y multiple times, e.g. MIN(__measure(...)) ran the
+ * timing measurement three times). */
+static inline size_t ks_min_inline(size_t x, size_t y) { return x < y ? x : y; }
+static inline size_t ks_max_inline(size_t x, size_t y) { return x > y ? x : y; }
+#define MIN(X,Y) ks_min_inline((size_t)(X), (size_t)(Y))
+#define MAX(X,Y) ks_max_inline((size_t)(X), (size_t)(Y))
 #endif
 
 // #define DEBUG
@@ -36,16 +41,18 @@
 #define COLOR_YELLOW "\033[33m"
 #define COLOR_DEFAULT "\033[0m"
 
+/* AUDIT R42: SYSCHK / SYSCHK_pr are non-fatal — pr_warning (never pr_error,
+ * which exit()s) and return the failing result to the caller. */
 #define SYSCHK(x) ({ \
         typeof(x) __res = (x); \
         if (__res == (typeof(x))-1) \
-            pr_error("SYSCHK(" #x "): %m\n"); \
+            pr_warning("SYSCHK(" #x "): %m\n"); \
         __res; \
     })
 #define SYSCHK_pr(x, fmt) ({ \
         typeof(x) __res = (x); \
         if (__res == (typeof(x))-1) \
-            pr_error(fmt); \
+            pr_warning(fmt); \
         __res; \
     })
 
@@ -148,6 +155,8 @@ static inline int gl_debug(void) {
 
 static inline void pin_to_core(size_t core)
 {
+    /* AUDIT R42: guard CPU_SET out-of-bounds core index. */
+    if (core >= CPU_SETSIZE) return;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core, &cpuset);

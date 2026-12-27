@@ -215,32 +215,18 @@ static int magica_set_prop_info(struct magica_prop_info *pi, uint8_t *data,
   if (vlen >= PROP_VALUE_MAX) {
     return -1;
   }
+  /* AUDIT R42: long_prop.offset is attacker/corruption-controllable — never
+   * follow PROP_LONG_FLAG, only short inline values are written in place. */
   if (serial & PROP_LONG_FLAG) {
-    /* long value: offset is relative to the prop_info itself.
-     * Write the long buffer AND publish a new serial (keep kLongFlag)
-     * so readers observe the new value — old code left serial stale. */
-    char *long_dst = (char *)pi + pi->long_prop.offset;
-    size_t old_len = SERIAL_VALUE_LEN(serial);
-    size_t n = vlen < old_len ? vlen : old_len;
-    memcpy(long_dst, value, n);
-    long_dst[n] = '\0';
-    if (vlen > old_len) {
-      /* cannot grow the long buffer in place; keep bounded write */
-    }
-    /* also update the inline value area for readers not honoring long */
-    memcpy(pi->value, value, vlen + 1);
-    pi->serial = serial | 1U;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    pi->serial = (serial & ~(0xff000000U | 1U)) | (vlen << 24) |
-                 ((serial + 1) & 0x00ffffffU);
-  } else {
-    /* mark dirty, write value, publish new serial with length in top byte */
-    pi->serial = serial | 1U;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    memcpy(pi->value, value, vlen + 1);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    pi->serial = (vlen << 24) | ((serial + 1) & 0x00ffffffU);
+    return -1;
   }
+  /* AUDIT R42: dirty -> write value -> publish new serial via RELEASE. */
+  uint32_t dirty = (serial & 0x00ffffffU) | 1U;
+  __atomic_store_n(&pi->serial, dirty, __ATOMIC_RELEASE);
+  memset(pi->value, 0, PROP_VALUE_MAX);
+  memcpy(pi->value, value, vlen + 1);
+  uint32_t new_serial = (vlen << 24) | ((dirty + 1) & 0x00ffffffU);
+  __atomic_store_n(&pi->serial, new_serial, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -253,7 +239,7 @@ static int magica_set_prop_info(struct magica_prop_info *pi, uint8_t *data,
  * post cleanup can undo it.
  */
 #define MAGICA_PROP_DIR "/dev/__properties__"
-#define MAGICA_PROP_MAX_SAVED 64
+#define MAGICA_PROP_MAX_SAVED 256 /* AUDIT R42 */
 
 struct magica_saved_mode {
   char path[192];
@@ -318,6 +304,17 @@ static int magica_write_prop_value(const char *name, const char *value) {
         if (pi != NULL) {
           nhits++;
           if (magica_set_prop_info(pi, data, value) == 0) {
+            /* AUDIT R42: struct prop_area layout is bytes_used@0, serial_@4,
+             * magic@8, version@12 (matches offsets used above). Bump serial_
+             * with release semantics and wake futex waiters on both serials. */
+            uint32_t *area_serial = (uint32_t *)(m + 4);
+            uint32_t as_old =
+                __atomic_load_n(area_serial, __ATOMIC_RELAXED);
+            __atomic_store_n(area_serial, as_old + 1, __ATOMIC_RELEASE);
+            (void)syscall(SYS_futex, &pi->serial, FUTEX_WAKE_PRIVATE, 1,
+                          NULL, NULL, 0);
+            (void)syscall(SYS_futex, area_serial, FUTEX_WAKE_PRIVATE, 1,
+                          NULL, NULL, 0);
             rc = 0;
           }
         }
@@ -365,6 +362,19 @@ int magica_enable_adb_root(uint16_t port) {
    * to 0644 so plain O_RDWR (no CAP_DAC_OVERRIDE dependence) succeeds.
    * AUDIT H-6 (round 2): remember the original modes so post cleanup can
    * put them back instead of leaving the area world-readable all boot. */
+  /* AUDIT R42: a previous enable may have left saved modes un-restored —
+   * restore them first and reset the table so we never record our own
+   * already-chmodded 0755/0644 modes as the "original" ones. */
+  if (g_saved_mode_cnt > 0 || g_saved_dir_valid) {
+    for (int i = g_saved_mode_cnt - 1; i >= 0; i--) {
+      (void)chmod(g_saved_modes[i].path, g_saved_modes[i].mode);
+    }
+    g_saved_mode_cnt = 0;
+    if (g_saved_dir_valid) {
+      (void)chmod(MAGICA_PROP_DIR, g_saved_dir_mode);
+      g_saved_dir_valid = 0;
+    }
+  }
   {
     struct stat st;
     if (stat(MAGICA_PROP_DIR, &st) == 0) {
@@ -377,7 +387,9 @@ int magica_enable_adb_root(uint16_t port) {
   if (dir) {
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
-      if (de->d_name[0] == '.') {
+      /* AUDIT R42: properties_serial is not a serialized context area. */
+      if (de->d_name[0] == '.' ||
+          strcmp(de->d_name, "properties_serial") == 0) {
         continue;
       }
       char path[192];
@@ -460,12 +472,18 @@ static void magica_save_and_chmod(const char *path, mode_t want) {
   if (stat(path, &st) != 0) {
     return;
   }
-  if (g_saved_mode_cnt < MAGICA_PROP_MAX_SAVED) {
-    snprintf(g_saved_modes[g_saved_mode_cnt].path,
-             sizeof(g_saved_modes[g_saved_mode_cnt].path), "%s", path);
-    g_saved_modes[g_saved_mode_cnt].mode = st.st_mode & 07777;
-    g_saved_mode_cnt++;
+  /* AUDIT R42: only chmod after the original mode is recorded so cleanup
+   * can always undo it; when full, skip chmod and warn instead. */
+  if (g_saved_mode_cnt >= MAGICA_PROP_MAX_SAVED) {
+    pr_warning("magica: saved-mode table full (%d) — skipping chmod %s\n",
+               MAGICA_PROP_MAX_SAVED, path);
+    fsync(STDERR_FILENO);
+    return;
   }
+  snprintf(g_saved_modes[g_saved_mode_cnt].path,
+           sizeof(g_saved_modes[g_saved_mode_cnt].path), "%s", path);
+  g_saved_modes[g_saved_mode_cnt].mode = st.st_mode & 07777;
+  g_saved_mode_cnt++;
   if ((st.st_mode & 07777) != want) {
     (void)chmod(path, want);
   }
@@ -573,12 +591,20 @@ static int magica_read_file(const char *path, unsigned char **out,
     return -1;
   }
   if (st.st_mode & (S_IWGRP | S_IWOTH)) {
-    pr_warning("magica: module %s is group/world-writable (mode=%06o) — "
-               "refusing to load untrusted kernel code\n", path,
+    /* AUDIT R42: already O_NOFOLLOW-opened and owned by root/shell — fix
+     * adb push 0664/0666 modes in place rather than refusing the module. */
+    if (fchmod(fd, 0644) != 0) {
+      pr_warning("magica: module %s group/world-writable (mode=%06o) and "
+                 "fchmod 0644 failed errno=%d — refusing\n", path,
+                 (unsigned)st.st_mode, errno);
+      fsync(STDERR_FILENO);
+      close(fd);
+      return -1;
+    }
+    pr_warning("magica: module %s had group/world-writable mode=%06o — "
+               "corrected to 0644 via fchmod, continuing\n", path,
                (unsigned)st.st_mode);
-    fsync(STDERR_FILENO);
-    close(fd);
-    return -1;
+    st.st_mode = (st.st_mode & ~0777) | 0644;
   }
   if (st.st_size <= 0 || (uint64_t)st.st_size > MAGICA_MODULE_MAX_BYTES) {
     pr_warning("magica: module %s has implausible size %lld\n", path,
@@ -1179,6 +1205,11 @@ static int magica_replace_vermagic(unsigned char **bufp, size_t *lenp,
       continue;
     }
     const char *name = (const char *)(buf + shstr_off + name_off);
+    /* AUDIT R42: verify NUL terminator lies within shstrtab before strcmp. */
+    if (!(name_off < shstr_size) ||
+        strnlen(name, shstr_size - name_off) >= (shstr_size - name_off)) {
+      continue;
+    }
     if (strcmp(name, ".modinfo") == 0) {
       modinfo_idx = i;
       modinfo_off = (size_t)magica_elf_word(sh + 0x18, le);
@@ -1347,7 +1378,7 @@ int magica_load_module(const char *path, const char *params) {
   unsigned char *buf = NULL;
   size_t len = 0;
   if (magica_read_file(path, &buf, &len) != 0) {
-    pr_error("magica: cannot read module %s\n", path);
+    pr_warning("magica: cannot read module %s\n", path);
     return 0;
   }
 
@@ -1357,7 +1388,7 @@ int magica_load_module(const char *path, const char *params) {
   }
   Elf64_Ehdr *eh = (Elf64_Ehdr *)buf;
   if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) {
-    pr_error("magica: not an ELF64 module: %s\n", path);
+    pr_warning("magica: not an ELF64 module: %s\n", path);
     free(buf);
     return 0;
   }

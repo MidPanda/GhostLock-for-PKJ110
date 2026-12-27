@@ -202,7 +202,12 @@ uint32_t __futex_hash(futex_key_t *key, uint32_t futex_hashsize)
 unsigned long futex_hashsize = (unsigned long)-1;
 void futex_init(void)
 {
-    futex_hashsize = SYSCHK(sysconf(_SC_NPROCESSORS_ONLN) * 256);
+    /* AUDIT R42: non-fatal sysconf fallback; 8 cores still yields 8*256=2048. */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu <= 0) {
+        ncpu = 8;
+    }
+    futex_hashsize = (unsigned long)ncpu * 256UL;
 }
 uint32_t futex_hash(size_t addr, size_t mm)
 {

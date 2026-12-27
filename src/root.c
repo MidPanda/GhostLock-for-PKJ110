@@ -6,6 +6,14 @@ int root_magica_done;
  * the root sh asynchronously, so root_child_done/root_uid_after (cred-patch
  * child only) stay 0 — the final verdict must consult this flag instead. */
 int umh_root_done;
+/* round 30 (2026-12-27) verification protocol (see common.h):
+ *   umh_root_verified   set only by install_umh_root() (umh_root.c) after the
+ *                       script's "script RESULT" was seen and its enforce=
+ *                       matches the pre-drop SELinux value;
+ *   root_su_verified    set by the cred-patch fallback below only when the
+ *                       child proved a usable su (report.su_verified). */
+int umh_root_verified;
+int root_su_verified;
 uint8_t selinux_before = 0xff;
 uint8_t selinux_after = 0xff;
 uint32_t root_uid_before = 0xffffffff;
@@ -50,11 +58,74 @@ static int ksu_module_present(void);
  * timeout is recorded so the caller can refuse to proceed instead of running
  * setuid(0) with live anti-root hooks.
  */
-static volatile sig_atomic_t g_kallsyms_timed_out;
+/* AUDIT R42: root_shared is defined in common.h (frozen), so allocate a dedicated
+ * MAP_SHARED page for kallsyms_timed_out. A plain static int is COW-private after
+ * fork() and the parent's read of it never sees the child's alarm. */
+static volatile sig_atomic_t *g_kallsyms_timed_out_shm = NULL;
 
 static void kallsyms_alarm_handler(int sig) {
   (void)sig;
-  g_kallsyms_timed_out = 1;
+  if (g_kallsyms_timed_out_shm) {
+    *g_kallsyms_timed_out_shm = 1;
+  }
+}
+
+/* AUDIT R42: bounded WNOHANG reap helpers — never block forever on a D-state task. */
+static void root_wait_reap_bounded(pid_t pid, int timeout_ms) {
+  if (pid <= 0) {
+    return;
+  }
+  int waited_ms = 0;
+  for (;;) {
+    int st = 0;
+    pid_t wp = waitpid(pid, &st, WNOHANG);
+    if (wp == pid || (wp < 0 && errno != EINTR)) {
+      return;
+    }
+    if (waited_ms >= timeout_ms) {
+      return;
+    }
+    usleep(100000);
+    waited_ms += 100;
+  }
+}
+
+static void root_kill_and_reap_bounded(pid_t pid, int timeout_ms) {
+  if (pid <= 0) {
+    return;
+  }
+  if (kill(pid, SIGKILL) != 0 && errno != ESRCH) {
+    pr_warning("root child: kill(%d, SIGKILL) failed errno=%d\n", (int)pid,
+               errno);
+  }
+  root_wait_reap_bounded(pid, timeout_ms);
+}
+
+/*
+ * round 30 (M-2, 2026-12-27): "usable su" probe for the cred-patch fallback.
+ *
+ * The fallback used to count `setenforce_ret == 0` (SELinux dropped to
+ * permissive) as ROOT success even when no root channel survived the child's
+ * exit. A permissive SELinux is NOT root access.
+ *
+ * A su is considered available only when /system/bin/su — the KSU-created su
+ * (preinstalled / re-created per boot by KSU userspace) — is executable for
+ * this uid. The embedded su
+ * lives at /apex/com.android.virt/bin/su plus a /data/local/tmp/su copy; its
+ * files can exist even when its daemon failed, so it is NOT probed by access
+ * here — it counts only via install_embedded_su() returning 1 (binary
+ * written, daemon forked, its socket observed within the 5 s poll budget),
+ * see report.su_install_ret in the report block below.
+ *
+ * LIMITATIONS: access(X_OK) proves an executable exists, NOT that `su -c id`
+ * actually returns uid 0 (a policy-denied su is still X_OK), and the embedded
+ * daemon check proves the socket appeared, not that a client exec through it
+ * succeeded. This is a real root-channel signal and strictly stronger than
+ * "SELinux is permissive", but callers must still confirm `su -c id` before
+ * trusting the run end-to-end.
+ */
+static int su_executable_available(void) {
+  return access("/system/bin/su", X_OK) == 0;
 }
 
 int spawn_root_child(void) {
@@ -73,6 +144,10 @@ int spawn_root_child(void) {
    * and missed these four. They now report failure the normal way; the caller
    * already does `if (!spawn_root_child()) return 0;`.
    */
+  if (g_kallsyms_timed_out_shm) {
+    munmap((void *)g_kallsyms_timed_out_shm, 4096);
+    g_kallsyms_timed_out_shm = NULL;
+  }
   void *shm = mmap(NULL, sizeof(*root_shared), prot, flags, -1, 0);
   if (shm == MAP_FAILED) {
     pr_warning("root child: mmap(root_shared) failed errno=%d — cannot spawn\n",
@@ -82,9 +157,26 @@ int spawn_root_child(void) {
   }
   root_shared = shm;
   memset(root_shared, 0, sizeof(*root_shared));
-  if (pipe(root_ready_pipe) != 0) {
-    pr_warning("root child: pipe(root_ready_pipe) failed errno=%d\n", errno);
+  /* AUDIT R42: shared kallsyms timeout flag page visible to both parent and child. */
+  g_kallsyms_timed_out_shm = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (g_kallsyms_timed_out_shm == MAP_FAILED) {
+    pr_warning("root child: mmap(timeout flag) failed errno=%d — cannot spawn\n",
+               errno);
     fsync(STDERR_FILENO);
+    g_kallsyms_timed_out_shm = NULL;
+    munmap(root_shared, sizeof(*root_shared));
+    root_shared = NULL;
+    return 0;
+  }
+  *g_kallsyms_timed_out_shm = 0;
+  root_ready_pipe[0] = root_ready_pipe[1] = -1;
+  /* AUDIT R42: pipe2(O_CLOEXEC). */
+  if (pipe2(root_ready_pipe, O_CLOEXEC) != 0) {
+    pr_warning("root child: pipe2(root_ready_pipe) failed errno=%d\n", errno);
+    fsync(STDERR_FILENO);
+    munmap((void *)g_kallsyms_timed_out_shm, 4096);
+    g_kallsyms_timed_out_shm = NULL;
     munmap(root_shared, sizeof(*root_shared));
     root_shared = NULL;
     return 0;
@@ -98,10 +190,16 @@ int spawn_root_child(void) {
     close(root_ready_pipe[1]);
     root_ready_pipe[0] = root_ready_pipe[1] = -1;
     root_child_pid = -1;
+    /* AUDIT R42: also unmap root_shared and timeout page on fork failure. */
+    munmap((void *)g_kallsyms_timed_out_shm, 4096);
+    g_kallsyms_timed_out_shm = NULL;
+    munmap(root_shared, sizeof(*root_shared));
+    root_shared = NULL;
     return 0;
   }
   if (root_child_pid == 0) {
     close(root_ready_pipe[0]);
+    root_ready_pipe[0] = -1;
 
     prctl(PR_SET_NAME, "ll_root_child");
     char ready = 1;
@@ -113,10 +211,16 @@ int spawn_root_child(void) {
      */
     if (write(root_ready_pipe[1], &ready, sizeof(ready)) !=
         (ssize_t)sizeof(ready)) {
+      close(root_ready_pipe[1]);
+      root_ready_pipe[1] = -1;
       _exit(3);
     }
+    /* AUDIT R42: close ready pipe write end right after writing ready. */
+    close(root_ready_pipe[1]);
+    root_ready_pipe[1] = -1;
 
-    for (int i = 0; i < 20000; i++) {
+    // AUDIT R42: child waits up to 90s for parent's go signal.
+    for (int i = 0; i < 90000; i++) {
       if (atomic_load(&root_shared->go)) {
         break;
       }
@@ -134,7 +238,10 @@ int spawn_root_child(void) {
      * AUDIT (run148): no oplus symbols in the first 2MB — also dump the
      * FULL kallsyms to /data/local/tmp/ksyms.txt for offline analysis,
      * restore kptr_restrict after the scan, and guard the read with
-     * SIGALRM (kallsyms seq_file reads can hang forever). */
+     * SIGALRM (kallsyms seq_file reads can hang forever).
+     * round 30 (L-2): the dump path is unlinked immediately after creation
+     * (see below) and is never left behind; it exists only as our private
+     * fd for this child and disappears before we start the scan. */
     {
       uint64_t pre = 0, post = 0;
       int kf = open("/proc/sys/kernel/kptr_restrict", O_WRONLY | O_CLOEXEC);
@@ -166,8 +273,12 @@ int spawn_root_child(void) {
       sigemptyset(&sa_new.sa_mask);
       sa_new.sa_flags = 0; /* no SA_RESTART: we want EINTR */
       sigaction(SIGALRM, &sa_new, &sa_old);
-      g_kallsyms_timed_out = 0;
-      alarm(20);
+      // AUDIT R42: kallsyms timeout is 12s and shared via MAP_SHARED page.
+      if (g_kallsyms_timed_out_shm) {
+        *g_kallsyms_timed_out_shm = 0;
+      }
+      alarm(12);
+      int scan_failed = 0;
       int ksfd = open("/proc/kallsyms", O_RDONLY | O_CLOEXEC);
       /*
        * AUDIT A-11 (round 25, 2026-12-12): this open used to be
@@ -185,13 +296,25 @@ int spawn_root_child(void) {
        * hostile file at the path makes the create fail, after which we simply
        * skip the dump instead of writing into it), and 0600 keeps the
        * kernel-address content out of other processes' reach while it exists.
-       * The launcher removes the file at the end of every run.
+       * round 30 (L-2): the old claim "the launcher removes the file" was
+       * FALSE (start.sh has no such rm; a 0600 root-owned ksyms.txt with
+       * kernel addresses stayed behind). We now unlink the path immediately
+       * after the exclusive open succeeds: the unlinked inode remains
+       * reachable only through our fd (we still write the full dump to it
+       * for offline analysis), and no path entry exists during or after the
+       * scan — even on timeout, signal or crash. On a hostile pre-planted
+       * file the O_EXCL open fails, we do NOT touch that file, and the dump
+       * is skipped.
        */
       unlink("/data/local/tmp/ksyms.txt");
       int dumpfd = open("/data/local/tmp/ksyms.txt",
                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                         0600);
       if (dumpfd >= 0) {
+        /* round 30 (L-2): we created it (O_EXCL|O_NOFOLLOW); drop the name
+         * now. All later writes go through the fd; "cleanup" is immediate
+         * and cannot be skipped by any error path below. */
+        unlink("/data/local/tmp/ksyms.txt");
         /* O_EXCL|O_NOFOLLOW guarantee we created it, but verify anyway: we
          * hold the fd (not the path), so fstat cannot be raced. The child's
          * cred has already been patched (uid==0 and fsuid==0 — see
@@ -210,14 +333,19 @@ int spawn_root_child(void) {
                      (unsigned)dst.st_mode, (unsigned)dst.st_uid);
           close(dumpfd);
           dumpfd = -1;
-          unlink("/data/local/tmp/ksyms.txt");
         }
+      }
+      if (ksfd < 0) {
+        scan_failed = 1; // AUDIT R42: cannot scan kallsyms -> report error
       }
       if (ksfd >= 0) {
         /* 8MB cap: oplus hook arrays live in .data (later in the seq_file;
          * 2MB only covers core text — run149 missed them). */
         size_t cap = 8u << 20;
         char *kbuf = malloc(cap);
+        if (!kbuf) {
+          scan_failed = 1; // AUDIT R42
+        }
         if (kbuf) {
           size_t klen = 0;
           while (klen < cap) {
@@ -273,12 +401,55 @@ int spawn_root_child(void) {
       fsync(STDERR_FILENO);
       root_shared->hooks_pre_addr = pre;
       root_shared->hooks_post_addr = post;
-      atomic_store(&root_shared->hooks_ready, 1);
-      for (int i = 0; i < 10000; i++) {
+      /* AUDIT R42: never publish a normal hooks_ready=1 on scan timeout, ksfd<0
+       * or missing key symbols — publish error code -1 so parent refuses. */
+      int kallsyms_timed_out =
+          (g_kallsyms_timed_out_shm && *g_kallsyms_timed_out_shm) ? 1 : 0;
+      if (!scan_failed && !kallsyms_timed_out && pre != 0 && post != 0) {
+        atomic_store(&root_shared->hooks_ready, 1);
+      } else {
+        pr_warning("root child: kallsyms hook scan invalid (scan_failed=%d "
+                   "timed_out=%d pre=%016llx post=%016llx) — reporting "
+                   "hooks_ready=-1\n",
+                   scan_failed, kallsyms_timed_out, (unsigned long long)pre,
+                   (unsigned long long)post);
+        fsync(STDERR_FILENO);
+        atomic_store(&root_shared->hooks_ready, -1);
+      }
+      // AUDIT R42: child waits max 20s for parent's hooks_zeroed decision.
+      for (int i = 0; i < 20000; i++) {
         if (atomic_load(&root_shared->hooks_zeroed)) {
           break;
         }
         usleep(1000);
+      }
+      char *skip_hook_env = getenv("GHOSTLOCK_SKIP_OPLUS_HOOK_CHECK");
+      int skip_hook_check = skip_hook_env && strcmp(skip_hook_env, "1") == 0;
+      if (atomic_load(&root_shared->hooks_zeroed) != 1) {
+        if (skip_hook_check) {
+          pr_warning("root child: GHOSTLOCK_SKIP_OPLUS_HOOK_CHECK=1 — "
+                     "proceeding despite hooks_zeroed=%d\n",
+                     atomic_load(&root_shared->hooks_zeroed));
+          fsync(STDERR_FILENO);
+        } else {
+          // AUDIT R42: NEVER run setgid(0)/setuid(0) with live anti-root hooks.
+          pr_warning("root child: oplus hooks NOT zeroed (hooks_ready=%d "
+                     "hooks_zeroed=%d) — refusing setgid/setuid, aborting\n",
+                     atomic_load(&root_shared->hooks_ready),
+                     atomic_load(&root_shared->hooks_zeroed));
+          fsync(STDERR_FILENO);
+          struct root_report fail_report;
+          memset(&fail_report, 0, sizeof(fail_report));
+          fail_report.uid_before = getuid();
+          fail_report.uid_after = getuid();
+          fail_report.su_verified = 0;
+          fail_report.magica_done = 0;
+          fail_report.setgid_ret = -1;
+          fail_report.setuid_ret = -1;
+          root_shared->report = fail_report;
+          atomic_store(&root_shared->done, 1);
+          _exit(4);
+        }
       }
       pr_info("child hooks zeroed=%d (proceeding to setuid)\n",
               atomic_load(&root_shared->hooks_zeroed));
@@ -353,6 +524,17 @@ int spawn_root_child(void) {
       report.wallpaper_ret = 0;
       report.wallpaper_errno = EPERM;
     }
+    /* round 30 (M-2): the embedded su path (install_embedded_su() == 1) means
+     * the su blob was written, its daemon forked and its socket observed
+     * within the 5 s poll budget (see preload.c:301-328). That is the only
+     * su proof available at this point; the magica paths below additionally
+     * probe /system/bin/su after KSU late-load, and the final publication
+     * does the same for the no-magica path. NOTE: this proves a usable su
+     * channel exists, not that `su -c id` returned 0 (see
+     * su_executable_available()'s limitation note). */
+    if (report.su_install_ret == 1) {
+      report.su_verified = 1;
+    }
     /*
      * Magica jailbreak stages run HERE, in the full-root child (this is
      * the upstream architecture: a root process does the late-load
@@ -362,10 +544,16 @@ int spawn_root_child(void) {
      *   enable_adb_root  → ro.debuggable=1 / ro.adb.secure=0 + adbd root
      *   try_load         → kernelsu.ko (if present)
      *   soft_reboot      → kill zygote/system_server (ColorOS watchdog)
-     * GHOSTLOCK_MAGICA_SOFT_REBOOT=0 skips the soft reboot.
+     * The soft reboot is opt-in: it is skipped unless
+     * GHOSTLOCK_MAGICA_SOFT_REBOOT=1 is set (default off).
      */
     {
       char *magica = getenv("GHOSTLOCK_MAGICA");
+      /* round 30 (M-6): ONE rule project-wide (umh_root.c umh_env_on(),
+       * tools/start.sh): GHOSTLOCK_MAGICA is ON when it starts with '1'
+       * (values such as "10" mean ON). The old mismatch was umh_root.c's
+       * script using strcmp == "1" while this test used prefix '1'; the
+       * script side was fixed to the prefix rule, not this side. */
       if (magica && magica[0] == '1') {
         pr_info("root child: Magica jailbreak mode (running as uid=%d)\n",
                 getuid());
@@ -460,18 +648,28 @@ int spawn_root_child(void) {
          * artifact-driven, not timer-driven. Enable explicitly with
          * GHOSTLOCK_MAGICA_SOFT_REBOOT=1 (parked until fops restore). */
         char *soft_rb = getenv("GHOSTLOCK_MAGICA_SOFT_REBOOT");
-        if (soft_rb && soft_rb[0] == '1') {
+        // AUDIT R42: compute magica_done first; park ONLY when soft_rb && magica_done==1.
+        {
+          int ksu_live = ksu_module_present();
+          report.magica_done = (ko_ok && ksu_live) ? 1 : 0;
+          pr_info("root child: ksu load result=%d /proc/modules=%d magica_done=%d\n",
+                  ko_ok, ksu_live, report.magica_done);
+          fsync(STDERR_FILENO);
+          if (ko_ok && !ksu_live) {
+            pr_warning("root child: init_module reported success but "
+                       "/proc/modules has no kernelsu — NOT counting as root\n");
+            fsync(STDERR_FILENO);
+          }
+        }
+        if (soft_rb && soft_rb[0] == '1' && report.magica_done == 1) {
           pr_info("root child: parked for soft reboot (fires after fops "
                   "restore)\n");
           fsync(STDERR_FILENO);
-          /* AUDIT H-7: same weak-signal fix as the non-parked path. */
-          {
-            int ksu_live = ksu_module_present();
-            report.magica_done = (ko_ok && ksu_live) ? 1 : 0;
-            pr_info("root child: (parked) ksu load result=%d "
-                    "/proc/modules=%d magica_done=%d\n", ko_ok, ksu_live,
-                    report.magica_done);
-            fsync(STDERR_FILENO);
+          /* round 30 (M-2): parked publication below must already carry the
+           * su verdict; /system/bin/su is (re)created by the KSU userspace
+           * late-load above, so probe it now, after the load. */
+          if (su_executable_available()) {
+            report.su_verified = 1;
           }
           root_shared->report = report;
           atomic_store(&root_shared->done, 1);
@@ -525,7 +723,18 @@ int spawn_root_child(void) {
             fsync(STDERR_FILENO);
           }
         }
+        /* round 30 (M-2): probe the KSU-provided /system/bin/su after the
+         * module load, before the report is published for the non-parked
+         * path. Do not clear an already-proven embedded-su verdict. */
+        if (su_executable_available()) {
+          report.su_verified = 1;
+        }
       }
+    }
+    /* round 30 (M-2): no-magica path also gets the /system/bin/su probe
+     * (preloaded KSU may already provide it) before publishing the report. */
+    if (!report.su_verified && su_executable_available()) {
+      report.su_verified = 1;
     }
     root_shared->report = report;
     atomic_store(&root_shared->done, 1);
@@ -533,10 +742,72 @@ int spawn_root_child(void) {
   }
 
   close(root_ready_pipe[1]);
+  root_ready_pipe[1] = -1;
 
-  char ready;
-  ssize_t got = read(root_ready_pipe[0], &ready, sizeof(ready));
-  return got == (ssize_t)sizeof(ready);
+  /* AUDIT R42: non-blocking ready read with poll + WNOHANG liveness check. */
+  int rfl = fcntl(root_ready_pipe[0], F_GETFL);
+  if (rfl >= 0) {
+    fcntl(root_ready_pipe[0], F_SETFL, rfl | O_NONBLOCK);
+  }
+  char ready = 0;
+  ssize_t got = 0;
+  struct timespec ts_s, ts_n;
+  clock_gettime(CLOCK_MONOTONIC, &ts_s);
+  int64_t deadline_ms =
+      (int64_t)ts_s.tv_sec * 1000 + ts_s.tv_nsec / 1000000 + 10000;
+  while (got < (ssize_t)sizeof(ready)) {
+    clock_gettime(CLOCK_MONOTONIC, &ts_n);
+    int64_t now_ms = (int64_t)ts_n.tv_sec * 1000 + ts_n.tv_nsec / 1000000;
+    int64_t rem_ms = deadline_ms - now_ms;
+    if (rem_ms <= 0) {
+      break;
+    }
+    int st = 0;
+    pid_t wp = waitpid(root_child_pid, &st, WNOHANG);
+    if (wp == root_child_pid || (wp < 0 && errno != EINTR)) {
+      root_child_pid = -1;
+      /* Child exited before reporting ready — fail immediately. */
+      pr_warning("root child: exited before ready byte (st=0x%x)\n", st);
+      break;
+    }
+    struct pollfd pfd = { .fd = root_ready_pipe[0], .events = POLLIN, .revents = 0 };
+    int pt = rem_ms < 200 ? (int)rem_ms : 200;
+    int pr = poll(&pfd, 1, pt);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+      ssize_t n = read(root_ready_pipe[0], &ready, sizeof(ready));
+      if (n > 0) {
+        got += n;
+        break;
+      }
+      if (n == 0) {
+        break;
+      }
+      if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        break;
+      }
+    }
+  }
+  if (root_ready_pipe[0] >= 0) {
+    close(root_ready_pipe[0]); // AUDIT R42: close read end after read attempt
+    root_ready_pipe[0] = -1;
+  }
+  if (got == (ssize_t)sizeof(ready) && ready == 1) {
+    return 1;
+  }
+  /* AUDIT R42: ready read failed/timed out — kill+reap child and clean up all. */
+  if (root_child_pid > 0) {
+    root_kill_and_reap_bounded(root_child_pid, 5000);
+    root_child_pid = -1;
+  }
+  munmap((void *)g_kallsyms_timed_out_shm, 4096);
+  g_kallsyms_timed_out_shm = NULL;
+  munmap(root_shared, sizeof(*root_shared));
+  root_shared = NULL;
+  return 0;
 }
 
 /*
@@ -584,6 +855,7 @@ int collect_root_child(int fd) {
   if (!root_shared) {
     return 0;
   }
+  int child_gone = 0;
   atomic_store(&root_shared->go, 1);
 
   /* oplus anti-root neutralization (oppo-unhook parity): the child scans
@@ -592,9 +864,19 @@ int collect_root_child(int fd) {
    * ColorOS security module no longer intercepts — no watchdog reboot, no
    * newly-spawned-app kills. Hook arrays live in kernel image .data:
    * configfs write, NOT pipe (pipe on image pages panics on PKJ110). */
-  for (int i = 0; i < 10000; i++) {
+  /* AUDIT R42: wait up to 20s for hooks_ready, abort early if child exits. */
+  for (int i = 0; i < 20000; i++) {
     if (atomic_load(&root_shared->hooks_ready)) {
       break;
+    }
+    if (root_child_pid > 0) {
+      int st = 0;
+      pid_t wp = waitpid(root_child_pid, &st, WNOHANG);
+      if (wp == root_child_pid || (wp < 0 && errno != EINTR)) {
+        child_gone = 1;
+        root_child_pid = -1;
+        break;
+      }
     }
     usleep(1000);
   }
@@ -602,7 +884,8 @@ int collect_root_child(int fd) {
    * (below the if/else) can require BOTH arrays fully cleared. */
   int pre_zeroed = 0;
   int post_zeroed = 0;
-  if (atomic_load(&root_shared->hooks_ready)) {
+  /* AUDIT R42: only a normal hooks_ready == 1 is valid (child sends -1 on error). */
+  if (!child_gone && atomic_load(&root_shared->hooks_ready) == 1) {
     uint64_t zero = 0;
     uint64_t verify = 0;
     int zeroed = 0;
@@ -683,8 +966,8 @@ int collect_root_child(int fd) {
       }
     }
   } else {
-    pr_warning("root child kallsyms scan timeout — proceeding WITHOUT "
-               "oplus hook zeroing (tamper detection may fire)\n");
+    pr_warning("root child kallsyms scan timeout/error or child exited — "
+               "NOT setting hooks_zeroed=1 (child will refuse setuid)\n");
     fsync(STDERR_FILENO);
   }
   /*
@@ -697,7 +980,11 @@ int collect_root_child(int fd) {
    */
   {
     int all_ok = 0;
-    if (atomic_load(&root_shared->hooks_ready) && !g_kallsyms_timed_out) {
+    // AUDIT R42: check shared kallsyms timeout flag visible across fork.
+    int shm_timed_out =
+        (g_kallsyms_timed_out_shm && *g_kallsyms_timed_out_shm) ? 1 : 0;
+    if (!child_gone && atomic_load(&root_shared->hooks_ready) == 1 &&
+        !shm_timed_out) {
       int want = 0, got = 0;
       if (root_shared->hooks_pre_addr) {
         want += 8;
@@ -718,7 +1005,9 @@ int collect_root_child(int fd) {
         fsync(STDERR_FILENO);
       }
     }
-    atomic_store(&root_shared->hooks_zeroed, all_ok ? 1 : 0);
+    /* AUDIT R42: non-zero refusal code (-1) wakes the child's wait immediately,
+     * and the child only proceeds on hooks_zeroed == 1. */
+    atomic_store(&root_shared->hooks_zeroed, all_ok ? 1 : -1);
   }
 
   /*
@@ -739,9 +1028,23 @@ int collect_root_child(int fd) {
    * this point; if it still times out we now kill the child instead of
    * leaking it (see below).
    */
+  /* AUDIT R42: WNOHANG liveness check in the done wait loop — if the child
+   * exits (e.g. refused hooks with _exit(4) before setting done, or crashed),
+   * break out immediately instead of waiting the full 45s. */
   for (int i = 0; i < 45000; i++) {
     if (atomic_load(&root_shared->done)) {
       break;
+    }
+    if (!child_gone && root_child_pid > 0) {
+      int st = 0;
+      pid_t wp = waitpid(root_child_pid, &st, WNOHANG);
+      if (wp == root_child_pid || (wp < 0 && errno != EINTR)) {
+        child_gone = 1;
+        root_child_pid = -1;
+        pr_warning("root child: exited early while waiting for done "
+                   "(st=0x%x) — stop waiting\n", st);
+        break;
+      }
     }
     usleep(1000);
   }
@@ -750,19 +1053,15 @@ int collect_root_child(int fd) {
      * AUDIT A-12: do not leave a root-credentialled child behind after
      * declaring failure — it may later load KSU / flip props / (with
      * SOFT_REBOOT) kill zygote, all after the parent has restored misc.fops
-     * and reported failure. Kill and reap it.
+     * and reported failure. Kill and bounded-reap it.
      */
     if (root_child_pid > 0) {
       pr_warning("root child: still running after 45s — killing pid=%d "
                  "(reporting failure)\n", (int)root_child_pid);
       fsync(STDERR_FILENO);
-      if (kill(root_child_pid, SIGKILL) != 0 && errno != ESRCH) {
-        pr_warning("root child: kill(%d) failed errno=%d\n",
-                   (int)root_child_pid, errno);
-      }
-      while (waitpid(root_child_pid, NULL, 0) < 0 && errno == EINTR) {
-        /* retry */
-      }
+      // AUDIT R42: bounded 5s WNOHANG reap after SIGKILL (D-state safe).
+      root_kill_and_reap_bounded(root_child_pid, 5000);
+      root_child_pid = -1;
     }
     return 0;
   }
@@ -770,19 +1069,35 @@ int collect_root_child(int fd) {
   struct root_report report = root_shared->report;
   root_uid_after = report.uid_after;
   root_magica_done = report.magica_done;
+  /* round 30 (M-2): mirror the child's su proof (see su_executable_available
+   * and install_embedded_su) to a global the verdict in main.c can read. */
+  root_su_verified = report.su_verified;
   setgid_ret = report.setgid_ret;
   setuid_ret = report.setuid_ret;
   setenforce_ret = report.setenforce_ret;
   setenforce_errno = report.setenforce_errno;
-  /* Only an EXPLICIT GHOSTLOCK_MAGICA_SOFT_REBOOT=1 parks the child (it
-   * waits for soft_reboot_go after the fops restore). Default (unset or
-   * 0): child exits normally — waitpid here; fire_magica_soft_reboot()
-   * then no-ops. */
+  /* AUDIT R42: magica_parked uses the exact same condition as the child's park
+   * gate (report.magica_done == 1 && soft_rb enabled). Non-parked reap uses a
+   * bounded 15s WNOHANG loop with a SIGKILL + 5s WNOHANG fallback. */
   char *soft_rb = getenv("GHOSTLOCK_MAGICA_SOFT_REBOOT");
-  int magica_parked = report.magica_done && soft_rb && soft_rb[0] == '1' &&
-                      root_child_pid > 0;
+  int magica_parked = (report.magica_done == 1) && soft_rb && soft_rb[0] == '1' &&
+                      root_child_pid > 0 && !child_gone;
   if (!magica_parked && root_child_pid > 0) {
-    waitpid(root_child_pid, NULL, 0);
+    int reaped = 0;
+    for (int i = 0; i < 150; i++) {
+      int st = 0;
+      pid_t wp = waitpid(root_child_pid, &st, WNOHANG);
+      if (wp == root_child_pid || (wp < 0 && errno != EINTR)) {
+        reaped = 1;
+        break;
+      }
+      usleep(100000);
+    }
+    if (!reaped) {
+      pr_warning("root child: not reaped within 15s — sending SIGKILL\n");
+      root_kill_and_reap_bounded(root_child_pid, 5000);
+    }
+    root_child_pid = -1;
   }
   return report.uid_after == 0 && report.euid_after == 0 &&
          report.gid_after == 0 && report.egid_after == 0;
@@ -804,7 +1119,13 @@ int fire_magica_soft_reboot(void) {
     return 0;
   }
   atomic_store(&root_shared->soft_reboot_go, 1);
-  waitpid(root_child_pid, NULL, 0);
+  /* round 32 (CROSS-F4): retry on EINTR; the child may take a moment to
+   * notice soft_reboot_go, and a spurious signal must not abandon the reap.
+   * The PID is only cleared once the wait has actually finished (or the child
+   * is not ours any more, i.e. a non-EINTR error). */
+  while (waitpid(root_child_pid, NULL, 0) < 0 && errno == EINTR) {
+    /* retry */
+  }
   root_child_pid = 0;
   return 1;
 }
@@ -815,7 +1136,6 @@ uint64_t find_task_by_tgid(int fd, uint32_t want_tgid) {
   /* head/init_task are .data pages: configfs read (pipe read of image
    * pages fails). Other tasks are slab: pipe read (configfs read of slab
    * panics HARDENED_USERCOPY). */
-  uint64_t init_task_p0 = data_addr(INIT_TASK);
   uint64_t entry = kernel_read64(fd, head);
   task_walk_iters = 0;
   task_walk_last_entry = 0;
@@ -833,42 +1153,29 @@ uint64_t find_task_by_tgid(int fd, uint32_t want_tgid) {
     }
 
     uint64_t task = entry - TASK_TASKS_OFF;
-    /* is_init must match the LIST NODE address: the walk yields
-     * init_task.tasks in canonical form and INIT_TASK_TASKS is the
-     * verified symbol (INIT_TASK base itself drifted — run89/90 compared
-     * task vs canon_addr(INIT_TASK) and never matched, so init went down
-     * the pipe path on a .data page → panic). The first list entry is
-     * always init itself, so i==0 is a hard fallback. */
-    int is_init = (i == 0) || (entry == canonical_head) ||
-                  (entry == canon_addr(INIT_TASK_TASKS)) ||
-                  (task == init_task_p0);
-    uint32_t pid, tgid;
+    /* AUDIT R42: drop hardcoded i==0 is_init. Only trust canonical KIMAGE VA
+     * task == canon_addr(INIT_TASK) or list entry == canonical_head. */
+    int is_init = (task == canon_addr(INIT_TASK)) || (entry == canonical_head);
+    uint32_t pid = 0, tgid = 0;
+    int ids_ok = 0;
     char comm[TASK_COMM_LEN + 1];
     memset(comm, 0, sizeof(comm));
     if (is_init) {
       uint64_t p64 = 0, t64 = 0;
-      kernel_read_data(fd, task + TASK_PID_OFF, &p64, sizeof(p64));
+      int pok = kernel_read_data(fd, task + TASK_PID_OFF, &p64, sizeof(p64)) ==
+                (ssize_t)sizeof(p64);
+      int tok = kernel_read_data(fd, task + TASK_TGID_OFF, &t64, sizeof(t64)) ==
+                (ssize_t)sizeof(t64);
       pid = (uint32_t)p64;
-      kernel_read_data(fd, task + TASK_TGID_OFF, &t64, sizeof(t64));
       tgid = (uint32_t)t64;
       kernel_read_data(fd, task + TASK_COMM_OFF, comm, TASK_COMM_LEN);
+      ids_ok = pok && tok;
     } else {
-      pid = pipe_read32(fd, task + TASK_PID_OFF);
-      tgid = pipe_read32(fd, task + TASK_TGID_OFF);
+      // AUDIT R42: confirm pipe reads succeeded before using pid/tgid.
+      int pok = pipe_phys_read_data(fd, task + TASK_PID_OFF, &pid, sizeof(pid));
+      int tok = pipe_phys_read_data(fd, task + TASK_TGID_OFF, &tgid, sizeof(tgid));
       pipe_phys_read_data(fd, task + TASK_COMM_OFF, comm, TASK_COMM_LEN);
-      if (i == 0 && pid == 0 && tgid == 0) {
-        /* DIAG: pipe read of slab task failed; cross-check configfs on
-         * same bytes (a.so reads task fields via pipe successfully). */
-        uint64_t cpid = 0, ctgid = 0;
-        kernel_read_data(fd, task + TASK_PID_OFF, &cpid, sizeof(cpid));
-        kernel_read_data(fd, task + TASK_TGID_OFF, &ctgid, sizeof(ctgid));
-        pr_info("root walk diag task=%016llx pipe_pid=%u pipe_tgid=%u "
-                "cfg_pid=%llu cfg_tgid=%llu pipebuf=%016zx idx=%d\n",
-                (unsigned long long)task, pid, tgid,
-                (unsigned long long)cpid, (unsigned long long)ctgid,
-                pipebuf_addr, pipebuf_pipe_idx);
-        fsync(STDERR_FILENO);
-      }
+      ids_ok = pok && tok;
     }
     task_walk_last_pid = pid;
     task_walk_last_tgid = tgid;
@@ -880,7 +1187,7 @@ uint64_t find_task_by_tgid(int fd, uint32_t want_tgid) {
       fsync(STDERR_FILENO);
     }
 
-    if (tgid == want_tgid || pid == want_tgid) {
+    if (ids_ok && (tgid == want_tgid || pid == want_tgid)) {
       found_task_pid = pid;
       found_task_tgid = tgid;
       memcpy(found_task_comm, comm, sizeof(found_task_comm));
@@ -888,55 +1195,95 @@ uint64_t find_task_by_tgid(int fd, uint32_t want_tgid) {
     }
 
     /* Link walk: init_task's tasks.next is .data (configfs); other tasks'
-     * tasks.next are slab (pipe). */
+     * tasks.next are slab (pipe). AUDIT R42: stop if next read fails. */
+    uint64_t next_entry = 0;
     if (is_init) {
-      entry = kernel_read64(fd, task + TASK_TASKS_OFF);
+      if (kernel_read_data(fd, task + TASK_TASKS_OFF, &next_entry,
+                           sizeof(next_entry)) != (ssize_t)sizeof(next_entry)) {
+        break;
+      }
     } else {
-      entry = pipe_read64(fd, task + TASK_TASKS_OFF);
+      if (!pipe_phys_read_data(fd, task + TASK_TASKS_OFF, &next_entry,
+                               sizeof(next_entry))) {
+        break;
+      }
     }
+    entry = next_entry;
   }
 
   return 0;
 }
+
+#define CRED_IDS_SIZE (CRED_SECUREBITS_OFF - CRED_UID_OFF) /* 32 bytes uid..fsgid */
 
 int patch_cred_identity(int fd, uintptr_t cred) {
   if (!is_direct_ptr(cred)) {
     return 0;
   }
 
-  uint64_t zero_ids[4] = {0};
-  if (!pipe_phys_write_data(fd, cred + CRED_UID_OFF, zero_ids, sizeof(zero_ids))) {
+  /* AUDIT R42: backup original uid/gid block, securebits and caps first. */
+  uint8_t ids_before[CRED_IDS_SIZE];
+  uint32_t securebits_before = 0;
+  uint64_t caps_before[CRED_CAP_WORDS];
+  if (!pipe_phys_read_data(fd, cred + CRED_UID_OFF, ids_before,
+                           sizeof(ids_before)) ||
+      !pipe_phys_read_data(fd, cred + CRED_SECUREBITS_OFF, &securebits_before,
+                           sizeof(securebits_before)) ||
+      !pipe_phys_read_data(fd, cred + CRED_CAPS_OFF, caps_before,
+                           sizeof(caps_before))) {
     return 0;
   }
 
+  /* Write securebits + caps FIRST; zeroing uid..fsgid goes LAST so a failure
+   * mid-way never leaves an unprivileged-cap uid-0 cred. Roll back on error. */
   uint32_t securebits = 0;
   if (!pipe_phys_write_data(
-      fd, cred + CRED_SECUREBITS_OFF, &securebits, sizeof(securebits))) {
-    return 0;
+          fd, cred + CRED_SECUREBITS_OFF, &securebits, sizeof(securebits))) {
+    goto rollback_identity;
   }
 
   uint64_t caps[CRED_CAP_WORDS] = {
     CAP_FULL, CAP_FULL, CAP_FULL, CAP_FULL, CAP_FULL,
   };
   if (!pipe_phys_write_data(fd, cred + CRED_CAPS_OFF, caps, sizeof(caps))) {
-    return 0;
+    goto rollback_identity;
   }
 
   uint64_t caps_after[CRED_CAP_WORDS] = {0};
   if (!pipe_phys_read_data(
-      fd, cred + CRED_CAPS_OFF, caps_after, sizeof(caps_after))) {
-    return 0;
+          fd, cred + CRED_CAPS_OFF, caps_after, sizeof(caps_after))) {
+    goto rollback_identity;
   }
   for (size_t i = 0; i < CRED_CAP_WORDS; i++) {
     if (caps_after[i] != CAP_FULL) {
       pr_info("root cap verify failed cred=%016llx idx=%zu got=%016llx want=%016llx\n",
               (unsigned long long)cred, i, (unsigned long long)caps_after[i],
               (unsigned long long)CAP_FULL);
-      return 0;
+      goto rollback_identity;
     }
   }
 
+  // AUDIT R42: zero the 32-byte uid..fsgid block in the LAST step.
+  {
+    uint8_t zero_ids[CRED_IDS_SIZE];
+    memset(zero_ids, 0, sizeof(zero_ids));
+    if (!pipe_phys_write_data(fd, cred + CRED_UID_OFF, zero_ids,
+                              sizeof(zero_ids))) {
+      goto rollback_identity;
+    }
+  }
   return 1;
+
+rollback_identity:
+  pr_warning("root patch_cred_identity failed cred=%016llx — attempting backup rollback\n",
+             (unsigned long long)cred);
+  (void)pipe_phys_write_data(fd, cred + CRED_SECUREBITS_OFF, &securebits_before,
+                             sizeof(securebits_before));
+  (void)pipe_phys_write_data(fd, cred + CRED_CAPS_OFF, caps_before,
+                             sizeof(caps_before));
+  (void)pipe_phys_write_data(fd, cred + CRED_UID_OFF, ids_before,
+                             sizeof(ids_before));
+  return 0;
 }
 
 int patch_cred_sid(int fd, uintptr_t cred) {
@@ -956,7 +1303,27 @@ int patch_cred_sid(int fd, uintptr_t cred) {
 }
 
 int patch_cred_object(int fd, uintptr_t cred) {
-  return patch_cred_identity(fd, cred) && patch_cred_sid(fd, cred);
+  // AUDIT R42: write SID while uid is still original (before uid=0), back it
+  // up so we can restore it if the identity patch fails and rolls back.
+  uint64_t security = pipe_read64(fd, cred + CRED_SECURITY_OFF);
+  uint32_t sid_before[2] = {0, 0};
+  if (is_direct_ptr(security)) {
+    (void)pipe_phys_read_data(
+        fd, security + selinux_cred_blob_off + SELINUX_CRED_OSID_OFF,
+        sid_before, sizeof(sid_before));
+  }
+  if (!patch_cred_sid(fd, cred)) {
+    return 0;
+  }
+  if (!patch_cred_identity(fd, cred)) {
+    if (is_direct_ptr(security)) {
+      (void)pipe_phys_write_data(
+          fd, security + selinux_cred_blob_off + SELINUX_CRED_OSID_OFF,
+          sid_before, sizeof(sid_before));
+    }
+    return 0;
+  }
+  return 1;
 }
 
 static int patch_task_seccomp(int fd, uintptr_t task) {
@@ -1022,7 +1389,7 @@ int install_android_root(int fd) {
   fsync(STDERR_FILENO);
   if (!spawn_root_child()) {
     pr_info("root spawn failed child=%d\n", root_child_pid);
-    return 0;
+    goto fail_root; // AUDIT R42
   }
   pr_info("root spawned child=%d\n", root_child_pid);
   fsync(STDERR_FILENO);
@@ -1043,7 +1410,7 @@ int install_android_root(int fd) {
     pr_warning("root: cannot read selinux_state before patching (%d) — "
                "aborting to avoid an unverified SELinux restore\n", errno);
     fsync(STDERR_FILENO);
-    return 0;
+    goto fail_root; // AUDIT R42
   }
   pr_info("root selinux_before=%u\n", selinux_before);
   fsync(STDERR_FILENO);
@@ -1114,7 +1481,7 @@ int install_android_root(int fd) {
   if (!is_direct_ptr(init_tasks_prev)) {
     pr_info("root bad init_tasks_prev=%016llx selinux_before=%u\n",
             (unsigned long long)init_tasks_prev, selinux_before);
-    return 0;
+    goto fail_root; // AUDIT R42
   }
   current_task_addr = init_tasks_prev - TASK_TASKS_OFF;
   pr_info("root current_task=%016llx\n",
@@ -1123,7 +1490,7 @@ int install_android_root(int fd) {
 
   /* current_task_addr may be init_task (.data) — configfs; else slab —
    * pipe (configfs slab read panics HARDENED_USERCOPY). */
-  if (current_task_addr == data_addr(INIT_TASK)) {
+  if (current_task_addr == canon_addr(INIT_TASK)) { // AUDIT R42: canonical KIMAGE VA
     uint64_t pid64 = 0, tgid64 = 0;
     kernel_read_data(fd, current_task_addr + TASK_PID_OFF, &pid64,
                      sizeof(pid64));
@@ -1148,13 +1515,21 @@ int install_android_root(int fd) {
               (uint32_t)root_child_pid, task_walk_iters,
               (unsigned long long)task_walk_last_entry, task_walk_last_pid,
               task_walk_last_tgid);
-      return 0;
+      goto fail_root; // AUDIT R42
     }
   }
 
   uintptr_t real_cred_slot = current_task_addr + TASK_REAL_CRED_OFF;
   current_real_cred_addr = pipe_read64(fd, real_cred_slot);
   current_cred_addr = pipe_read64(fd, current_task_addr + TASK_CRED_OFF);
+  if (!is_direct_ptr(current_real_cred_addr) ||
+      !is_direct_ptr(current_cred_addr)) {
+    // AUDIT R42: refuse to patch cred pointers that failed pipe readback.
+    pr_warning("root invalid cred addrs real=%016llx cred=%016llx\n",
+               (unsigned long long)current_real_cred_addr,
+               (unsigned long long)current_cred_addr);
+    goto fail_root;
+  }
   uintptr_t cred_security_slot = current_cred_addr + CRED_SECURITY_OFF;
   uintptr_t real_security_slot = current_real_cred_addr + CRED_SECURITY_OFF;
   current_cred_security_addr = pipe_read64(fd, cred_security_slot);
@@ -1179,19 +1554,19 @@ int install_android_root(int fd) {
   if (!patch_cred_object(fd, current_cred_addr)) {
     pr_info("root patch cred failed cred=%016llx\n",
             (unsigned long long)current_cred_addr);
-    return 0;
+    goto fail_root; // AUDIT R42
   }
   if (current_real_cred_addr != current_cred_addr &&
       !patch_cred_object(fd, current_real_cred_addr)) {
     pr_info("root patch real_cred failed real=%016llx\n",
             (unsigned long long)current_real_cred_addr);
-    return 0;
+    goto fail_root; // AUDIT R42
   }
 
   if (!patch_task_seccomp(fd, current_task_addr)) {
     pr_info("root patch seccomp failed task=%016llx\n",
             (unsigned long long)current_task_addr);
-    return 0;
+    goto fail_root; // AUDIT R42
   }
 
   /*
@@ -1317,13 +1692,14 @@ int install_android_root(int fd) {
   capable_head_after = kernel_read64(fd, data_addr(SECURITY_CAPABLE_HEAD));
   kernel_read_data(fd, selinux_addr, &selinux_after, sizeof(selinux_after));
   pr_info("root child result done=%d uid_after=%u setgid=%d/%d setuid=%d/%d "
-          "setenforce=%d/%d su=%d/%d daemon=%d wallpaper=%d/%d selinux=%u->%u "
+          "setenforce=%d/%d su=%d/%d daemon=%d su_verified=%d "
+          "wallpaper=%d/%d selinux=%u->%u "
           "cap=%016llx/%016llx\n",
           root_child_done, root_uid_after, report.setgid_ret,
           report.setgid_errno, report.setuid_ret, report.setuid_errno,
           setenforce_ret, setenforce_errno, report.su_install_ret,
-          report.su_install_errno, report.su_daemon_pid, report.wallpaper_ret,
-          report.wallpaper_errno,
+          report.su_install_errno, report.su_daemon_pid, report.su_verified,
+          report.wallpaper_ret, report.wallpaper_errno,
           selinux_before, selinux_after,
           (unsigned long long)capable_head_before,
           (unsigned long long)capable_head_after);
@@ -1345,44 +1721,87 @@ int install_android_root(int fd) {
    * So when a soft reboot is queued, KEEP permissive through the kill. */
   char *soft_rb_env = getenv("GHOSTLOCK_MAGICA_SOFT_REBOOT");
   int want_soft_rb = soft_rb_env && soft_rb_env[0] == '1';
-  if (selinux_after == 0 && selinux_before != 0 && !want_soft_rb) {
+  // AUDIT R42: keep permissive ONLY when a soft-reboot child really parked.
+  int keep_permissive_for_rb =
+      (root_child_done && report.magica_done && want_soft_rb);
+  if (!keep_permissive_for_rb) {
     uint8_t enf = selinux_before;
     ssize_t rr =
         kernel_write_data(fd, selinux_addr, &enf, sizeof(enf));
     uint8_t chk = 0;
     kernel_read_data(fd, selinux_addr, &chk, sizeof(chk));
-    /*
-     * AUDIT H-4 (2026-12-05): verify the restore actually landed instead of
-     * printing "restored" unconditionally.
-     */
+    /* Never exit() here: *ashmem_misc.fops is still fake (N-1b). */
     if (rr != (ssize_t)sizeof(enf) || chk != enf) {
-      /*
-       * AUDIT N-1b (round 3, 2026-12-06): pr_error() here exits the process.
-       * install_android_root() only runs on the UMH-failure fallback, i.e.
-       * while *ashmem_misc.fops is STILL the fake table — try_cfi_stage()
-       * restores it only AFTER this function returns. Exiting here therefore
-       * left the kernel pointing at the sprayed page (dangling file_operations
-       * -> PANIC_ON_OOPS), which is strictly worse than a device left
-       * permissive. Warn and let the caller finish its verified restore.
-       */
       pr_warning("root selinux RESTORE FAILED want=%u ret=%zd readback=%u — "
                  "device left permissive (fops restore still pending, do not "
                  "exit here)\n", enf, rr, chk);
+      fsync(STDERR_FILENO);
+      selinux_after = chk;
+      if (enf == 1) {
+        pr_warning("====================================================\n"
+                   "!!! REBOOT REQUIRED: SELinux restore to 1 FAILED     !!!\n"
+                   "====================================================\n");
+        fsync(STDERR_FILENO);
+        goto fail_root; // AUDIT R42: report failure when enforcing restore failed
+      }
     } else {
       pr_info("root selinux restored %u (ret=%zd chk=%u)\n", selinux_before,
               rr, chk);
+      fsync(STDERR_FILENO);
+      selinux_after = chk;
     }
-    fsync(STDERR_FILENO);
-    selinux_after = chk;
-  } else if (want_soft_rb && selinux_after == 0) {
-    pr_info("root selinux KEEP permissive for soft reboot (a.so parity)\n");
+  } else {
+    pr_info("root selinux KEEP permissive for confirmed parked soft reboot\n");
     fsync(STDERR_FILENO);
   }
-  /* run114 lesson: after the magica soft reboot (zygote kill) ColorOS
-   * init RESTORES selinux_enforcing to 1, so selinux_after==0 is not a
-   * valid success test when magica ran — the child had already flipped
-   * it to 0 (and setenforce(0) succeeded) before the reboot restored
-   * the flag. In magica mode the KSU module + su daemon are the root
-   * channel; without magica keep the global-permissive verification. */
-  return root_child_done && (report.magica_done || report.setenforce_ret == 0);
+  /* round 30 (M-2): the final verdict used to accept `setenforce_ret == 0`
+   * (SELinux dropped to permissive) as ROOT success — even though that flag
+   * is also 0 when GHOSTLOCK_KEEP_ENFORCING=1 merely skipped the write, and
+   * a permissive kernel is not a root channel after the child exits.
+   *
+   * The verdict now requires:
+   *   - the cred-patch child ran to completion and its own uid/euid/gid/egid
+   *     were all 0, AND
+   *   - a genuine root channel survived: either the KSU module is live
+   *     (report.magica_done, already double-checked via /proc/modules) or the
+   *     child proved a usable su (report.su_verified).
+   * report.su_verified is set only from install_embedded_su() == 1 (su blob
+   * written, daemon forked, socket observed) or access("/system/bin/su",
+   * X_OK) after the KSU load. Both are availability proofs, not an
+   * execution proof (`su -c id`), so callers should still confirm with a real
+   * su invocation; but the old permissive-only false positive is gone.
+   * selinux_after is reported but no longer part of the verdict: after a
+   * magica soft reboot ColorOS init restores enforcing=1, and with
+   * GHOSTLOCK_KEEP_ENFORCING=1 it was never dropped. */
+  return root_child_done && report.uid_after == 0 &&
+         report.euid_after == 0 && report.gid_after == 0 &&
+         report.egid_after == 0 &&
+         (report.magica_done || report.su_verified);
+
+fail_root:
+  /* AUDIT R42: unified cleanup for install_android_root failure paths (and
+   * callers' retry ladder). collect_root_child() never munmaps root_shared, so
+   * munmap guarded by a non-NULL pointer (set NULL afterwards) is idempotent
+   * and avoids double-munmap. */
+  if (root_child_pid > 0) {
+    root_kill_and_reap_bounded(root_child_pid, 5000);
+    root_child_pid = -1;
+  }
+  if (root_ready_pipe[0] >= 0) {
+    close(root_ready_pipe[0]);
+    root_ready_pipe[0] = -1;
+  }
+  if (root_ready_pipe[1] >= 0) {
+    close(root_ready_pipe[1]);
+    root_ready_pipe[1] = -1;
+  }
+  if (root_shared) {
+    munmap(root_shared, sizeof(*root_shared));
+    root_shared = NULL;
+  }
+  if (g_kallsyms_timed_out_shm) {
+    munmap((void *)g_kallsyms_timed_out_shm, 4096);
+    g_kallsyms_timed_out_shm = NULL;
+  }
+  return 0;
 }

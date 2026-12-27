@@ -207,6 +207,10 @@ struct root_report {
   int wallpaper_ret;
   int wallpaper_errno;
   int magica_done;
+  /* round 30 (2026-12-27): 1 only after the fallback child verified a usable
+   * root (su present and executable/working). setenforce_ret==0 means only
+   * 'SELinux permissive' and must never be treated as a ROOT success signal. */
+  int su_verified;
   /* AUDIT H 2026-12-05: 1 once magica_post_cleanup() restored the adb-root
    * properties (ro.debuggable=0 / ro.adb.secure=1). 0 means the loudest
    * ColorOS tamper signal may still be set. */
@@ -272,8 +276,50 @@ extern uint64_t fops_before;
 extern uint64_t fops_after;
 extern int root_child_done;
 extern int root_magica_done;
-/* 1 once install_umh_root succeeded (UMH root path — see root.c). */
+/* round 30/32 verification protocol (umh_root_done / umh_root_verified are
+ * defined in root.c; umh_page_dirty in umh_root.c):
+ *   umh_root_done      1 once the kernel execve succeeded and the script owns
+ *                      the root path (cred-patch fallback must NOT run).
+ *   umh_root_verified  1 only when the script's "script RESULT ..." was seen
+ *                      within the bounded wait AND its enforce= matches the
+ *                      pre-drop SELinux value AND (when GHOSTLOCK_MAGICA=1)
+ *                      RESULT ksu=1. RESULT absent => unconfirmed. Round 34
+ *                      (UMH-F2b): RESULT and end must also agree on ksu= and
+ *                      sf= (v.end_ksu == v.ksu && v.end_sf == v.sf), matching
+ *                      the shell's _sf_verdict_fresh; a mismatch is
+ *                      definitive: NOT verified.
+ * install_umh_root() return: 0 injection failed (fallback OK ONLY while
+ *   umh_page_dirty==0), 1 RESULT observed and verified, 2 execve succeeded
+ *   but RESULT unconfirmed (path taken, NOT success; main.c must not print
+ *   ROOT 成功 / rc=0).
+ *   root_su_verified: 1 only if the cred-patch fallback proved a usable su.
+ *
+ * round 32 dirty-page protocol (UMH-F1), tightened by round 35 (UMH-F1c):
+ * umh_page_dirty is defined in umh_root.c and cleared by
+ * install_umh_root() at entry. It is set to 1 on EVERY failure path once the
+ * worklist link has been attempted (link_attempted) — the mapping is
+ * deliberately conservative and does not depend on any unlocked observation
+ * looking "clean". Round 35 removed the last such branch: a self-linked head
+ * (or a head repaired by write + readback) cannot prove that a worker did
+ * not dequeue the fake work first. process_one_work() list_del_init()s the
+ * work BEFORE running it, the UMH_NO_WAIT child may still read the page, and
+ * the pwq counters may still be decremented. After link_attempted a
+ * successful unlink only repairs the list head best-effort: linked stays 1
+ * (SELinux kept permissive), the three pwq counters are NOT rolled back (a
+ * worker may still decrement them), the root script is left in place, and
+ * the page is DIRTY. Failure before any link attempt (validation, pool busy,
+ * pwq state) is still clean (dirty==0).
+ * While umh_page_dirty==1 the sprayed page MUST NOT be reused/retried and the
+ * cred-patch fallback (install_android_root) MUST NOT run: the page may still
+ * hold a fake work_struct. install_child_root() must stop before the
+ * fallback, try_cfi_stage() must break out of its retry ladder, and main.c
+ * must report ROOT_VERDICT=UMH_PAGE_DIRTY + REBOOT REQUIRED and return 11.
+ * tools/start.sh maps rc 11 to the same verdict and runs NO su/boot_id/CLEAN
+ * step afterwards. Dirty is NOT success. */
 extern int umh_root_done;
+extern int umh_root_verified;
+extern int umh_page_dirty;
+extern int root_su_verified;
 extern char ashmem_path[256];
 extern uint8_t selinux_before;
 extern uint8_t selinux_after;
@@ -450,8 +496,10 @@ int is_image_alias_ptr(uintptr_t value);
  * instead of killing us mid-chain. */
 void park_forever(const char *why);
 void install_crash_guards(void);
-/* Arm the guard right before the destructive *ashmem_misc.fops write and
- * disarm it once the real table is verified back. While armed, fatal signals
+/* round 30 (H-3): arm at the FIRST destructive write — the slide stage
+ * (slide_leak_kernel_base arms it before its first pselect write) — and keep
+ * it armed until the real fops table is verified back. Every run_exploit()
+ * return after that point must disarm or park. While armed, fatal signals
  * park instead of killing the process. */
 void arm_kernel_dirty_guard(void);
 void disarm_kernel_dirty_guard(void);
@@ -553,5 +601,16 @@ extern pid_t root_child_pid;
 extern int root_ready_pipe[2];
 extern struct root_shared *root_shared;
 extern int memfd_leak;
+
+/* round-42 full-audit shared interfaces (defined once, cross-module) */
+extern atomic_int route_abort_flag;     /* set to 1 to abort in-flight route threads (util.c) */
+extern int reclaim_skb_sent_count;     /* full-size skbs sent in last prepare_kernel_page (util.c) */
+extern int g_fake_fops_fd;             /* open fd whose f_op is the sprayed fake fops (util.c; set by fops.c) */
+extern int umh_page_dirty;             /* umh_root.c: fake work page may still be in use by kernel */
+int crash_guard_fatal_signal(void);    /* non-zero if crash guard handler already caught a fatal signal */
+int crash_guard_is_armed(void);        /* non-zero if kernel-dirty guard is currently armed */
+
+#define FOPS_PTR_MASK (~3ULL)
+#define TARGET_KERNEL_RELEASE_STR "6.6.89-android15-8-gf4dc45704e54-abogki446052083-4k"
 
 #endif

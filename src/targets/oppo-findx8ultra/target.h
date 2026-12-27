@@ -26,6 +26,8 @@
  */
 
 #define BUILD_VARIANT_LABEL "oppo_pkj110_16_4k"
+// AUDIT R42: exact expected uname release for this offset profile.
+#define TARGET_KERNEL_RELEASE "6.6.89-android15-8-gf4dc45704e54-abogki446052083-4k"
 
 /* Memory layout - ARM64 VA_BITS=39, Qualcomm */
 #define KIMAGE_TEXT_BASE 0xffffffc080000000ULL

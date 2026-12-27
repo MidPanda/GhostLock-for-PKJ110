@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
-"""Post-build assertion checks for the GhostLock exploit.
+"""Post-build assertion checks for the GhostLock exploit (round 42 rewrite).
 
-WHY THIS EXISTS
----------------
-The first fix round added a "stay alive to avoid a dangling fops table" guard
-that read beautifully in C:
+Improvements over the pre-round-42 checker:
+  * compiles EVERY src/*.c translation unit into an isolated per-run tempdir
+    with flags matching _build.py (no shared /tmp/*.verify.s races, -pthread
+    and --rtlib flags aligned);
+  * builds a REAL assembly call graph (all named functions parsed via
+    `.type name,@function` + `bl`/`b` symbol targets, including tail calls)
+    and takes the transitive closure from the dirty-window root set instead
+    of checking a flat hand-maintained allowlist only;
+  * forbidden in the dirty closure: exit, _Exit, abort, err, errx, __assert_fail,
+    __assert2 (direct or tail-called). `_exit` is allowed ONLY in child-only
+    helpers (clone_child / clone_leak_child); anywhere else in the dirty
+    closure it is a HARD FAIL with the exact call chain printed;
+  * loop checks use true backward branches (branch line index > label line
+    index), never forward branches;
+  * C-source checks strip comments and string literals first so neither
+    comments nor format strings can spoof presence/absence or brace balance;
+  * pr_error dead-rollback scan covers ALL src/*.c files (including util.c,
+    magica.c, preload.c), scoped to the enclosing {} block;
+  * SYSCHK macro is asserted non-fatal (no pr_error/exit in its expansion);
+  * run_exploit must call arm_kernel_dirty_guard, disarm_kernel_dirty_guard
+    and restore_real_fops_or_park in its own C body (not in a string/comment).
 
-    pr_error("...restore failed...");   /* => printf + exit(-1) */
-    for (;;) { sleep(3600); }           /* dead code, never emitted */
-
-The compiler deleted it, and nobody noticed because the source looked right.
-The second audit only caught it by generating assembly and searching for the
-constant. This script automates that check so the same class of bug cannot
-silently return.
-
-Checks:
-  1. `sleep(3600)` must be emitted (park_forever's infinite loop).
-  2. `misc_fops_maybe_fake` must be STORED somewhere in run_exploit.
-  3. The crash-guard signals must be installed.
-  4. proc_modules_has must contain a real loop (backward branch).
-  5. No `pr_error(` may appear textually before a rollback in the same block
-     (heuristic; reported as a warning, not a failure).
-
-Usage:
-    python _verify_build.py            # uses the toolchain below
 Exit code 0 = all hard checks passed.
 """
+import glob
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from collections import deque
 
 NDK = (
     os.environ.get("ANDROID_NDK_HOME")
@@ -38,398 +39,482 @@ NDK = (
     or os.environ.get("NDK")
     or r"F:\Develop\android-ndk-r27d"
 )
-CLANG = os.path.join(NDK, r"toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe")
-SYSROOT = os.path.join(NDK, r"toolchains\llvm\prebuilt\windows-x86_64\sysroot")
-RESDIR = os.path.join(NDK, r"toolchains\llvm\prebuilt\windows-x86_64\lib\clang\18")
 SRCDIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _host_tag():
+    if sys.platform.startswith("win"):
+        return "windows-x86_64"
+    if sys.platform == "darwin":
+        return "darwin-x86_64"
+    return "linux-x86_64"
+
+
+def _find_toolchain():
+    base = os.path.join(NDK, "toolchains", "llvm", "prebuilt")
+    exe = ".exe" if os.name == "nt" else ""
+    tags = [_host_tag()] + [t for t in ("windows-x86_64", "linux-x86_64", "darwin-x86_64") if t != _host_tag()]
+    for tag in tags:
+        root = os.path.join(base, tag)
+        clang = os.path.join(root, "bin", "clang" + exe)
+        if os.path.exists(clang):
+            res = ""
+            rd = sorted(glob.glob(os.path.join(root, "lib", "clang", "*")), reverse=True)
+            for d in rd:
+                if os.path.isdir(d):
+                    res = d
+                    break
+            return clang, os.path.join(root, "sysroot"), res
+    return "", "", ""
+
+
+CLANG, SYSROOT, RESDIR = _find_toolchain()
 
 COMMON = [
     "--target=aarch64-linux-android35",
     "--sysroot=" + SYSROOT,
     "-resource-dir", RESDIR,
+    "--rtlib=compiler-rt",
+    "--unwindlib=none",
     "-fPIC", "-O2", "-g0",
-    "-Isrc", "-I" + os.path.join(SRCDIR, "src"),
-    '-DTARGET_CONFIG_H="targets/oppo-findx8ultra/target.h"',
+    "-Wall", "-Wextra",
+    "-I" + os.path.join(SRCDIR, "src"),
     "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-unused-function",
+    "-pthread",
 ]
 
 failures = []
 warnings = []
 
+# Root set: functions that run (directly or via callees) while *ashmem_misc.fops
+# may point at our sprayed page, or while the slide KASLR leak write is armed.
+DIRTY_WINDOW_ROOTS = {
+    # main.c
+    "run_main_route_threads", "waiter_thread", "owner_thread", "consumer_thread",
+    "restore_real_fops_or_park", "set_pselect_write_mode", "clear_pselect_write",
+    # fops.c
+    "do_pselect_fake_lock_route", "open_selected_fds", "try_cfi_stage",
+    "install_child_root", "leak_kernel_base", "restore_slide_boot_id",
+    "repair_fake_fops_llseek", "refresh_fake_fops_text",
+    # pipe.c
+    "install_pipe_physrw", "prepare_pipe_buffer_page", "prepare_pipe_buffer_page_child",
+    "init_ctx", "find_pipe_buffer", "read_pipe_slab", "pipe_reclaim_cache_gate",
+    "pipe_phys_read", "pipe_phys_write", "forge_pipe_buffers_on_page",
+    "pipe_restore_slot", "pipe_phys_read_data", "pipe_phys_write_data",
+    "pipe_read64", "pipe_write64",
+    # umh_root.c
+    "install_umh_root", "fork_swordfish_watcher",
+    # root.c
+    "install_android_root", "collect_root_child", "spawn_root_child",
+    # secureguard.c
+    "neutralize_secureguard",
+    # util.c
+    "kill_child", "open_memfd", "clone_leak_child", "clone_child", "clone_memfd",
+    "prepare_good_kernel_page", "prepare_kernel_page", "configfs_read_once",
+    "configfs_write_once", "kernel_read_data", "kernel_write_data",
+    "park_forever", "install_crash_guards", "proc_modules_has",
+    "try_set_ashmem_name_blob", "try_put_blob_no_zeros", "try_put_blob_zero_at",
+}
 
-def emit_asm(rel_path):
-    out = os.path.join(tempfile.gettempdir(),
-                       os.path.basename(rel_path) + ".verify.s")
+# Static helpers clang -O2 may inline into a checked caller (their machine
+# code is checked inside the caller body when inlined). Added to BFS if emitted.
+INLINE_OPTIONAL_ROOTS = {
+    "pipe_drain_bytes", "pipe_timed_read", "slide_pselect_stack_copy",
+}
+
+# Reviewed fork-child _exit budgets (manually verified inside fork child
+# branches — never run by the parent/main process, so parent-held page fds
+# stay open). Values = max permitted `bl _exit` count in the emitted body.
+CHILD_EXIT_BUDGETS = {
+    # round 43: audited — sole _exit is inside `if (pid == 0)` right after failed
+    # execv (resolve_ksud_path_c inlined into install_umh_root; and run_c_cmd_timeout).
+    "install_umh_root": 1,
+    "run_c_cmd_timeout": 1,
+    "clone_child": 8,
+    "clone_leak_child": 8,
+    "fork_swordfish_watcher": 2,
+    "install_su_in_pid_mntns": 6,
+    "install_embedded_su": 6,
+    "magica_install_kernelsu_aso": 4,
+    "magica_setprop": 2,
+    "prepare_pipe_buffer_page": 3,
+    "restorecon_wallpaper_files": 2,
+    "spawn_root_child": 7,
+    "try_chcon": 2,
+}
+
+# Always-fatal C library entry points forbidden anywhere in the dirty closure.
+HARD_FORBIDDEN = {
+    "exit", "_Exit", "abort", "err", "errx", "__assert_fail", "__assert2",
+}
+
+_ASM_CACHE = {}
+
+
+def emit_asm(rel_path, tmpdir):
+    if rel_path in _ASM_CACHE:
+        return _ASM_CACHE[rel_path]
+    out = os.path.join(tmpdir, os.path.basename(rel_path) + ".s")
     cmd = [CLANG] + COMMON + ["-S", "-o", out, os.path.join("src", rel_path)]
     r = subprocess.run(cmd, cwd=SRCDIR, capture_output=True, text=True)
     if r.returncode != 0:
-        failures.append(f"cannot compile {rel_path}: {r.stderr[:400]}")
+        failures.append(f"cannot compile {rel_path}: {r.stderr[:600]}")
+        _ASM_CACHE[rel_path] = None
         return None
     with open(out, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
+        txt = f.read()
+    _ASM_CACHE[rel_path] = txt
+    return txt
 
 
-def function_body(asm, name):
-    """Return the text of `name:` up to its .Lfunc_end marker.
+def parse_asm_functions(asm):
+    """Map function symbol name -> body text (label through .size/.Lfunc_end)."""
+    funcs = {}
+    lines = asm.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*\.type\s+([A-Za-z_$][\w$]*),@function", line)
+        if not m:
+            continue
+        name = m.group(1)
+        for j in range(i + 1, min(i + 6, len(lines))):
+            if re.match(rf"^{re.escape(name)}:\s*(?://.*)?$", lines[j]):
+                end = len(lines)
+                for k in range(j + 1, len(lines)):
+                    if re.match(rf"^\s*\.size\s+{re.escape(name)}\b", lines[k]) or lines[k].startswith(".Lfunc_end"):
+                        end = k + 1
+                        break
+                funcs[name] = "\n".join(lines[j:end])
+                break
+    return funcs
 
-    clang emits the label as `name:   // @name`, so allow trailing text.
-    """
-    m = re.search(rf"^{re.escape(name)}:[ \t]*(?://.*)?$", asm, re.MULTILINE)
+
+CALL_RE = re.compile(r"\b(?:bl|b)\s+([A-Za-z_][A-Za-z0-9_$]*)(?:@PLT|@plt)?\b")
+
+
+def body_calls(body):
+    calls = set()
+    for line in body.splitlines():
+        # Strip trailing // comment first so comment words never count as calls.
+        code = line.split("//", 1)[0]
+        if not code.strip():
+            continue
+        m = CALL_RE.search(code)
+        if m:
+            tgt = m.group(1)
+            # Exclude local labels like .LBB... (regex already requires leading letter)
+            calls.add(tgt)
+    return calls
+
+
+def call_sites(body, target):
+    sites = []
+    for i, line in enumerate(body.splitlines()):
+        code = line.split("//", 1)[0]
+        if re.search(rf"\b(?:bl|b)\s+{re.escape(target)}(?:@PLT|@plt)?\b", code):
+            sites.append(i + 1)
+    return sites
+
+
+def strip_c_comments_and_strings(src, keep_strings=False):
+    out = []
+    i, n = 0, len(src)
+    state = "code"
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if ch == "/" and nxt == "*":
+                state = "block"; i += 2; continue
+            if ch == "/" and nxt == "/":
+                state = "line"; i += 2; continue
+            if ch == '"':
+                state = "str";
+                out.append('""' if not keep_strings else '"')
+                i += 1; continue
+            if ch == "'":
+                state = "chr"; out.append("0"); i += 1; continue
+            out.append(ch); i += 1; continue
+        if state == "block":
+            if ch == "*" and nxt == "/":
+                state = "code"; out.append(" "); i += 2; continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1; continue
+        if state == "line":
+            if ch == "\n":
+                state = "code"; out.append("\n")
+            i += 1; continue
+        if state == "str":
+            if ch == "\\":
+                i += 2; continue
+            if ch == '"':
+                state = "code"; out.append('"')
+            i += 1; continue
+        if state == "chr":
+            if ch == "\\":
+                i += 2; continue
+            if ch == "'":
+                state = "code"
+            i += 1; continue
+    return "".join(out)
+
+
+def extract_c_function_body(stripped_src, name):
+    m = re.search(rf"\b{re.escape(name)}\s*\([^;{{}}]*\)\s*\{{", stripped_src)
     if not m:
         return None
-    start = m.start()
-    end = asm.find(".Lfunc_end", start)
-    return asm[start:end if end != -1 else len(asm)]
+    start = stripped_src.index("{", m.start())
+    depth, i = 1, start + 1
+    while i < len(stripped_src) and depth > 0:
+        if stripped_src[i] == "{":
+            depth += 1
+        elif stripped_src[i] == "}":
+            depth -= 1
+        i += 1
+    return stripped_src[start + 1:i - 1]
 
 
-# ---------------------------------------------------------------------------
-# AUDIT P-7 (round 4, 2026-12-12): the dirty-window exit check.
-#
-# WHY THIS REPLACES THE TEXT HEURISTIC
-# ------------------------------------
-# Check 6 below scans `pr_error(` and the 8 lines after it. Three rounds in a
-# row proved that model insufficient:
-#
-#   1. round 2 missed `pr_error(...); goto fail_unlink;`      (fixed in round 3)
-#   2. round 3 missed the rollback living in ANOTHER function  (fixed here)
-#   3. it cannot see SYSCHK(), which expands to pr_error()
-#
-# The invariant that actually matters is machine-level and needs no heuristics:
-#
-#   Once *ashmem_misc.fops points at our sprayed page, the ONLY things that
-#   restore it are try_cfi_stage()'s `fail:` block, its success path, and
-#   main.c's restore_real_fops_or_park(). All three require a normal `return`.
-#   Therefore no function on that call chain may call exit().
-#
-# `bl exit` in the emitted assembly is a fact, not a guess. This check counts
-# it directly and cannot be defeated by macro expansion, inlining, or clever
-# formatting.
-# ---------------------------------------------------------------------------
-
-# Every function reachable while *ashmem_misc.fops == fake_fops, plus the
-# helpers they inline. exit@plt must be ZERO in all of them.
-DIRTY_WINDOW_FUNCS = {
-    # AUDIT A-1 (round 7, 2026-12-12): main.c was MISSING from this table for
-    # rounds 3-6. The window opens at main.c's set_pselect_write_mode(...)
-    # (main.c:611) and closes at restore_real_fops_or_park() (main.c:685);
-    # these four functions all execute inside it. Their exits were total 5,
-    # and "38 functions verified / BUILD-CHECK PASS" hid them because
-    # coverage was incomplete, not because the code was clean.
-    "main.c": [
-        "run_main_route_threads",
-        "waiter_thread",
-        "owner_thread",
-        "consumer_thread",
-    ],
-    "fops.c": [
-        "do_pselect_fake_lock_route",
-        "open_selected_fds",
-        "try_cfi_stage",
-        "install_child_root",
-        "leak_kernel_base",
-        "restore_slide_boot_id",
-        "repair_fake_fops_llseek",
-        "refresh_fake_fops_text",
-    ],
-    "pipe.c": [
-        "install_pipe_physrw",
-        "prepare_pipe_buffer_page",
-        "prepare_pipe_buffer_page_child",
-        "init_ctx",
-        "find_pipe_buffer",
-        "read_pipe_slab",
-        "pipe_reclaim_cache_gate",
-        "pipe_phys_read",
-        "pipe_phys_write",
-        "forge_pipe_buffers_on_page",
-        "pipe_restore_slot",
-    ],
-    "umh_root.c": [
-        "install_umh_root",
-        "fork_swordfish_watcher",
-    ],
-    "root.c": [
-        "install_android_root",
-        "collect_root_child",
-        "spawn_root_child",
-    ],
-    "secureguard.c": [
-        "neutralize_secureguard",
-        # sg_scan_and_zero_handlers / sg_zero_report_state are `static` and
-        # get inlined into neutralize_secureguard at -O2, so they do not have
-        # their own symbol. Checking the parent covers them: their exits, if
-        # any, land in neutralize_secureguard's body. (They contain no
-        # pr_error()/SYSCHK() today — all their failure paths are pr_warning.)
-    ],
-    "util.c": [
-        "kill_child",
-        "open_memfd",
-        "clone_leak_child",
-        "clone_memfd",
-        "prepare_good_kernel_page",
-        "prepare_kernel_page",
-        "configfs_read_once",
-        "configfs_write_once",
-        "kernel_read_data",
-        "kernel_write_data",
-        "park_forever",
-        "install_crash_guards",
-        "proc_modules_has",
-    ],
-}
-
-# Files whose assembly we need for the dirty-window check.
-_DIRTY_ASM_CACHE = {}
+def has_true_backward_loop(body):
+    lines = body.splitlines()
+    label_pos = {}
+    for idx, line in enumerate(lines):
+        m = re.match(r"^(\.L[A-Za-z0-9_.$]+):", line.strip())
+        if m:
+            label_pos[m.group(1)] = idx
+    for idx, line in enumerate(lines):
+        code = line.split("//", 1)[0].strip()
+        m = re.match(r"^(?:b(?:\.[a-z]+)?|cbz|cbnz|tbz|tbnz)\s+[^,]*,?\s*(\.L[A-Za-z0-9_.$]+)$", code)
+        if m and m.group(1) in label_pos:
+            if label_pos[m.group(1)] < idx:
+                return True
+    return False
 
 
-def dirty_asm(rel):
-    if rel not in _DIRTY_ASM_CACHE:
-        _DIRTY_ASM_CACHE[rel] = emit_asm(rel)
-    return _DIRTY_ASM_CACHE[rel]
-
-
-def check_dirty_window_exits():
-    """HARD FAIL if any dirty-window function emits exit().
-
-    `_exit` is allowed: it terminates only the current process and is the
-    correct tool in a forked child. `park_forever` is allowed and encouraged.
-
-    AUDIT A-2 (round 7, 2026-12-12): the caller used to print
-    "38 functions verified" and "BUILD-CHECK PASS", which READS as "the dirty
-    window contains no exit". It never meant that — it meant "the functions I
-    listed contain no exit". main.c was missing from the list for four rounds
-    and its 5 exits were therefore invisible. To stop that from recurring, this
-    function returns an explicit coverage record and the report prints the
-    covered-file set plus any known-uncovered file that reaches the window.
-    """
-    checked = 0
-    covered = {}
-    for rel, funcs in DIRTY_WINDOW_FUNCS.items():
-        asm = dirty_asm(rel)
+def check_dirty_callgraph(tmpdir):
+    all_funcs = {}       # name -> list of (rel, body) — prefer unique or global
+    owner = {}           # name -> rel where found
+    files = sorted(glob.glob(os.path.join(SRCDIR, "src", "*.c")))
+    for p in files:
+        rel = os.path.relpath(p, os.path.join(SRCDIR, "src"))
+        asm = emit_asm(rel, tmpdir)
         if asm is None:
-            continue  # emit_asm already recorded the failure
-        covered[rel] = 0
-        for fn in funcs:
-            body = function_body(asm, fn)
-            if body is None:
-                failures.append(
-                    f"{rel}: dirty-window function '{fn}' not found in the "
-                    "emitted assembly — was it renamed, inlined away, or "
-                    "deleted? Update DIRTY_WINDOW_FUNCS if intentional.")
-                continue
-            checked += 1
-            covered[rel] += 1
-            n_exit = len(re.findall(r"\bbl\s+exit\b", body))
-            if n_exit:
-                # Pull the offending call sites so the fix is obvious.
-                sites = []
-                lines = body.splitlines()
-                for i, line in enumerate(lines):
-                    if re.search(r"\bbl\s+exit\b", line):
-                        # walk back for the format string / the printer call
-                        strref = "?"
-                        for j in range(i, max(-1, i - 30), -1):
-                            m = re.search(
-                                r"adrp\s+x0,\s*(\.L\.?str\.\d+(?:\.\d+)?)", lines[j])
-                            if m:
-                                strref = m.group(1)
-                                break
-                        sites.append(f"line {i} ({strref})")
-                failures.append(
-                    f"{rel}: '{fn}' emits exit() x{n_exit} but it runs while "
-                    f"*ashmem_misc.fops is the fake table. exit() skips "
-                    f"try_cfi_stage()'s fail: restore AND main.c's "
-                    f"restore_real_fops_or_park(), leaving a dangling fops "
-                    f"table -> PANIC_ON_OOPS. Use pr_warning() + return, or "
-                    f"park_forever(). Sites: {', '.join(sites)}")
-    return checked, covered
+            continue
+        for fn, body in parse_asm_functions(asm).items():
+            # Prefer the first definition (avoid weak duplicates). Keep map per rel too.
+            if fn not in all_funcs:
+                all_funcs[fn] = body
+                owner[fn] = rel
+
+    missing = sorted(r for r in DIRTY_WINDOW_ROOTS if r not in all_funcs)
+    for r in missing:
+        # Roots may legitimately be renamed only after human review; surface loudly.
+        failures.append(
+            f"dirty-window root function '{r}' not found in ANY emitted assembly "
+            f"— renamed or inlined? Review and update DIRTY_WINDOW_ROOTS intentionally."
+        )
+
+    # BFS transitive closure over known function symbols.
+    visited = set()
+    parent = {}
+    q = deque()
+    for r in sorted(DIRTY_WINDOW_ROOTS | INLINE_OPTIONAL_ROOTS):
+        if r in all_funcs:
+            visited.add(r)
+            q.append(r)
+    while q:
+        cur = q.popleft()
+        for callee in sorted(body_calls(all_funcs[cur])):
+            if callee in all_funcs and callee not in visited:
+                visited.add(callee)
+                parent[callee] = cur
+                q.append(callee)
+
+    def chain_to(fn):
+        path = [fn]
+        while path[-1] in parent:
+            path.append(parent[path[-1]])
+        return " -> ".join(reversed(path))
+
+    bad_hits = []
+    exit_hits = []
+    for fn in sorted(visited):
+        body = all_funcs[fn]
+        for tgt in sorted(body_calls(body)):
+            base = tgt
+            if tgt in HARD_FORBIDDEN or base in HARD_FORBIDDEN:
+                n = len(call_sites(body, tgt))
+                bad_hits.append(f"{owner.get(fn, '?')}:{fn} -> {tgt} (x{n}) [{chain_to(fn)}]")
+            elif tgt == "_exit":
+                n = len(call_sites(body, tgt))
+                allowed = CHILD_EXIT_BUDGETS.get(fn, 0)
+                if n > allowed:
+                    exit_hits.append(f"{owner.get(fn, '?')}:{fn} -> _exit (x{n}, budget {allowed}) [{chain_to(fn)}]")
+
+    for h in bad_hits:
+        failures.append(
+            f"dirty-window call-graph closure reaches fatal exit/abort '{h}' — "
+            f"while *ashmem_misc.fops is fake (or slide write armed), exiting or "
+            f"aborting frees the sprayed page under the kernel -> PANIC. Use "
+            f"pr_warning()+return or park_forever()."
+        )
+    for h in exit_hits:
+        failures.append(
+            f"dirty-window closure exceeds reviewed fork-child _exit budget '{h}' — "
+            f"only reviewed fork-child branches (CHILD_EXIT_BUDGETS) may call _exit; "
+            f"re-audit the new call site before raising the budget."
+        )
+
+    # Also report how many closure functions were checked for visibility.
+    return len(visited), sorted({owner.get(f, "?") for f in visited})
 
 
 def main():
-    util = emit_asm("util.c")
-    mainc = emit_asm("main.c")
-    if util is None or mainc is None:
-        report()
+    if not CLANG:
+        print("FAIL: clang toolchain not found; set ANDROID_NDK_HOME")
         return 1
+    with tempfile.TemporaryDirectory(prefix="gl-verify-") as tmpdir:
+        util = emit_asm("util.c", tmpdir)
+        mainc = emit_asm("main.c", tmpdir)
+        if util is None or mainc is None:
+            report()
+            return 1
+        ufuncs = parse_asm_functions(util)
+        mfuncs = parse_asm_functions(mainc)
 
-    # 1. park_forever must actually loop forever.
-    body = function_body(util, "park_forever")
-    if body is None:
-        failures.append("park_forever not found in util.s")
-    else:
-        if "#3600" not in body and "3600" not in body:
-            failures.append(
-                "park_forever does not emit sleep(3600) — the infinite park "
-                "was optimized away (is the loop reachable?)")
-        # a self-branch back to an earlier local label == the infinite loop
-        labels = re.findall(r"^(\.LBB\d+_\d+):", body, re.MULTILINE)
-        self_loop = False
-        for lab in labels:
-            if re.search(rf"b\s+{re.escape(lab)}\b", body):
-                self_loop = True
-                break
-        if not self_loop:
-            failures.append(
-                "park_forever has no backward branch — it may fall through "
-                "and return, which would let the process exit with a dirty "
-                "kernel")
+        # 1. park_forever must emit sleep(3600) and a REAL backward loop after it.
+        body = ufuncs.get("park_forever")
+        if body is None:
+            failures.append("park_forever not found in util.c assembly")
+        else:
+            lines = body.splitlines()
+            sleep_idx = [i for i, l in enumerate(lines) if re.search(r"\bbl\s+sleep\b", l.split("//", 1)[0])]
+            if not sleep_idx or "3600" not in body:
+                failures.append("park_forever does not emit sleep(3600)")
+            else:
+                after = "\n".join(lines[sleep_idx[0] + 1:])
+                label_pos = {}
+                for idx, l in enumerate(lines):
+                    m = re.match(r"^(\.L\S+):", l.strip())
+                    if m:
+                        label_pos[m.group(1)] = idx
+                loop_ok = False
+                for idx in range(sleep_idx[0] + 1, len(lines)):
+                    m = re.search(r"\bb\s+(\.L\S+)", lines[idx].split("//", 1)[0])
+                    if m and label_pos.get(m.group(1), 10**9) < sleep_idx[0]:
+                        loop_ok = True
+                        break
+                if not loop_ok and not has_true_backward_loop(after):
+                    failures.append("park_forever has no backward branch jumping back past sleep(3600)")
 
-    # 2. crash guards must be installed for the documented signals.
-    #
-    # AUDIT N-5 (round 3, 2026-12-06): counting `bl sigaction` is
-    # implementation-dependent — install_crash_guards() loops over a `sigs[]`
-    # table, and clang may unroll, vectorise, or share the call block depending
-    # on the NDK version, changing the count without changing behaviour. Assert
-    # the SOURCE shape (all five signals registered + handler wired up) and use
-    # the assembly only as a weaker "at least one call exists" signal.
-    src_util = os.path.join(SRCDIR, "src", "util.c")
-    with open(src_util, "r", encoding="utf-8", errors="replace") as f:
-        util_src = f.read()
-    guard_fn = re.search(r"void\s+install_crash_guards\s*\([^)]*\)\s*\{",
-                         util_src)
-    if not guard_fn:
-        failures.append("install_crash_guards not defined in util.c")
-    else:
-        # take the function body up to the next top-level closing brace
-        rest = util_src[guard_fn.end():]
-        depth, endpos = 1, len(rest)
-        for k, ch in enumerate(rest):
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    endpos = k
+        # 2. crash guards: 10 core signals + handler in util.c source (comment-stripped).
+        with open(os.path.join(SRCDIR, "src", "util.c"), encoding="utf-8", errors="replace") as f:
+            util_src_clean = strip_c_comments_and_strings(f.read(), keep_strings=True)
+        guard_body = extract_c_function_body(util_src_clean, "install_crash_guards")
+        if guard_body is None:
+            failures.append("install_crash_guards not defined in util.c")
+        else:
+            for sig in ("SIGINT", "SIGTERM", "SIGHUP", "SIGPIPE", "SIGQUIT",
+                        "SIGSEGV", "SIGBUS", "SIGABRT", "SIGILL", "SIGFPE"):
+                if sig not in guard_body:
+                    failures.append(f"install_crash_guards does not register {sig}")
+            if "fatal_signal_handler" not in guard_body and "sa_handler" not in guard_body:
+                failures.append("install_crash_guards does not install a signal handler")
+        ig = ufuncs.get("install_crash_guards")
+        if ig is None or "sigaction" not in ig:
+            failures.append("install_crash_guards emits no sigaction call in assembly")
+
+        # 3. arm / disarm / restore_real_fops_or_park must be called inside run_exploit body.
+        with open(os.path.join(SRCDIR, "src", "main.c"), encoding="utf-8", errors="replace") as f:
+            main_src_clean = strip_c_comments_and_strings(f.read(), keep_strings=False)
+        re_body = extract_c_function_body(main_src_clean, "run_exploit")
+        if re_body is None:
+            failures.append("run_exploit not found in main.c")
+        else:
+            if "arm_kernel_dirty_guard(" not in re_body:
+                failures.append("run_exploit never calls arm_kernel_dirty_guard()")
+            if "disarm_kernel_dirty_guard(" not in re_body:
+                failures.append("run_exploit never calls disarm_kernel_dirty_guard() (HARD FAIL)")
+            if "restore_real_fops_or_park(" not in re_body:
+                failures.append("run_exploit does not call restore_real_fops_or_park()")
+            # run_exploit may hand the guard to a wrapper; verify across main.c if not direct.
+            if "disarm_kernel_dirty_guard(" not in main_src_clean:
+                failures.append("main.c never calls disarm_kernel_dirty_guard() anywhere")
+        if "misc_fops_maybe_fake" not in main_src_clean.replace("misc_fops_maybe_fake = 0", "misc_fops_maybe_fake=0"):
+            if not re.search(r"\bmisc_fops_maybe_fake\s*=", main_src_clean):
+                warnings.append("no assignment to misc_fops_maybe_fake found in main.c")
+
+        # 4. proc_modules_has must contain a TRUE backward loop branch.
+        pm = ufuncs.get("proc_modules_has")
+        if pm is None:
+            failures.append("proc_modules_has not found in util.c assembly")
+        elif not has_true_backward_loop(pm):
+            failures.append("proc_modules_has has no true backward branch — still a single read()")
+
+        # 5. SYSCHK macro must be non-fatal (no pr_error / exit inside SYSCHK expansion).
+        ks_utils = os.path.join(SRCDIR, "src", "kernelsnitch", "utils.h")
+        if os.path.exists(ks_utils):
+            raw_lines = open(ks_utils, encoding="utf-8", errors="replace").read().splitlines()
+            macro_txt = None
+            for li in range(len(raw_lines)):
+                l = raw_lines[li]
+                if l.startswith("#define SYSCHK(x)") or l.startswith("#define SYSCHK("):
+                    parts = [l]
+                    j = li
+                    while parts[-1].rstrip().endswith("\\") and j + 1 < len(raw_lines):
+                        j += 1
+                        parts.append(raw_lines[j])
+                    macro_txt = " ".join(parts)
                     break
-        body_src = rest[:endpos]
-        for sig in ("SIGINT", "SIGTERM", "SIGHUP", "SIGPIPE", "SIGQUIT"):
-            if sig not in body_src:
-                failures.append(
-                    f"install_crash_guards does not register {sig} "
-                    "(expected SIGINT/SIGTERM/SIGHUP/SIGPIPE/SIGQUIT)")
-        if "fatal_signal_handler" not in body_src:
-            failures.append(
-                "install_crash_guards does not set fatal_signal_handler")
+            if macro_txt is not None:
+                if re.search(r"\b(pr_error|exit|_exit|abort)\b", macro_txt):
+                    failures.append("SYSCHK macro still calls pr_error/exit (must be non-fatal pr_warning)")
+            else:
+                failures.append("could not extract SYSCHK macro from utils.h")
 
-    body = function_body(util, "install_crash_guards")
-    if body is None:
-        failures.append("install_crash_guards not found in util.s")
-    elif "sigaction" not in body:
-        failures.append("install_crash_guards emits no sigaction call at all")
-
-    # 3. the arm/disarm pair must appear in run_exploit.
-    if "arm_kernel_dirty_guard" not in mainc:
-        failures.append("run_exploit never calls arm_kernel_dirty_guard")
-    if "disarm_kernel_dirty_guard" not in mainc:
-        warnings.append("run_exploit never calls disarm_kernel_dirty_guard")
-
-    # 4. the fops-restore gate must be a real store, not dead code.
-    if "misc_fops_maybe_fake" not in mainc and "misc_fops_maybe_fake" not in util:
-        warnings.append("misc_fops_maybe_fake not referenced")
-    if not re.search(r"restore_real_fops_or_park", mainc):
-        failures.append("run_exploit does not call restore_real_fops_or_park")
-
-    # 5. proc_modules_has must stream (loop), not single-read.
-    body = function_body(util, "proc_modules_has")
-    if body is None:
-        failures.append("proc_modules_has not found in util.s")
-    else:
-        labels = re.findall(r"^(\.LBB\d+_\d+):", body, re.MULTILINE)
-        if not any(re.search(rf"b\s+{re.escape(lab)}\b", body) for lab in labels):
-            failures.append("proc_modules_has has no backward branch — it is "
-                            "still a single read()")
-
-    # 6. `pr_error()` must not be followed by code that is meant to run.
-    #
-    # AUDIT N-4 (round 3, 2026-12-06): this check used to look only for
-    # `sleep(3600)` / `park_forever` after a pr_error(). That misses the far
-    # more common shape — a rollback after the exit:
-    #
-    #     pr_error("...");            /* printf + exit(-1) */
-    #     goto fail_unlink;           /* dead code */
-    #
-    # which is exactly the round-3 N-1 finding (the emitted assembly had every
-    # pr_error collapsing into one printf+exit tail, and the whole fail_unlink
-    # rollback was unreachable). Passing the build while that bug was live is a
-    # confirmed false negative, so this is now a HARD FAILURE.
-    #
-    # A pr_error() is allowed only when nothing follows it that is required for
-    # rollback. We look at the next few non-comment lines for: goto/return,
-    # unlink, rollback-ish writes, restore, park.
-    ROLLBACK_MARKERS = ("goto ", "unlink(", "park_forever", "sleep(3600)",
-                        "restore", "_restore", "rollback", "write64(",
-                        "write32(", "kernel_write", "configfs_write")
-    for rel in ("fops.c", "main.c", "pipe.c", "umh_root.c", "root.c",
-                "secureguard.c", "slide.c"):
-        path = os.path.join(SRCDIR, "src", rel)
-        if not os.path.exists(path):
-            continue
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        for i, line in enumerate(lines):
-            stripped = line.lstrip()
-            if stripped.startswith("*") or stripped.startswith("//") \
-                    or stripped.startswith("/*"):
-                continue
-            if "pr_error(" not in line:
-                continue
-            # Skip the pr_error definition itself / the macro body.
-            if rel == "kernelsnitch/utils.h":
-                continue
-            for nxt in lines[i + 1:i + 9]:
-                s = nxt.lstrip()
-                if s.startswith("*") or s.startswith("//") \
-                        or s.startswith("\"") or not s.strip():
+        # 6. pr_error() must not precede unreachable rollback in the same {} scope — ALL src/*.c.
+        ROLLBACK_MARKERS = (
+            "goto ", "return", "unlink(", "close(", "munmap(", "park_forever",
+            "sleep(3600)", "restore", "_restore", "rollback", "write64(",
+            "write32(", "kernel_write", "configfs_write",
+        )
+        for p in sorted(glob.glob(os.path.join(SRCDIR, "src", "*.c"))):
+            rel = os.path.relpath(p, os.path.join(SRCDIR, "src"))
+            clean = strip_c_comments_and_strings(open(p, encoding="utf-8", errors="replace").read(), keep_strings=False)
+            lines = clean.splitlines()
+            for i, line in enumerate(lines):
+                if "pr_error(" not in line:
                     continue
-                if any(m in nxt for m in ROLLBACK_MARKERS):
-                    failures.append(
-                        f"{rel}:{i+1}: pr_error() is followed by unreachable "
-                        f"rollback code ({nxt.strip()[:70]!r}) — pr_error() "
-                        "expands to printf()+exit(-1) and never returns. Use "
-                        "pr_warning() so the rollback actually runs.")
-                    break
+                # Track brace depth from the pr_error line forward; stop when leaving scope.
+                depth = line[:line.index("pr_error(")].count("{") - line[:line.index("pr_error(")].count("}")
+                for j in range(i, min(len(lines), i + 14)):
+                    seg = lines[j]
+                    if j > i:
+                        # Close of enclosing block at or before any statement ends scope.
+                        closes = seg.count("}") - seg.count("{")
+                        if depth + closes < 0 or (seg.lstrip().startswith("}") and depth <= 0):
+                            break
+                        if any(mk in seg for mk in ROLLBACK_MARKERS):
+                            failures.append(
+                                f"{rel}:{i+1}: pr_error() is followed by unreachable rollback/"
+                                f"return code ({seg.strip()[:70]!r}) — pr_error() never returns. "
+                                f"Use pr_warning() so the rollback actually runs."
+                            )
+                            break
+                        depth += closes
 
-    # 7. The built artifact must exist where the README says it does, and every
-    # binary that gets embedded into the .so must be present.
-    #
-    # NOTE: this check used to compare build/ against src/build/ and report
-    # "one was not regenerated" when they differed. That check could never
-    # FAIL for the right reason on a Windows checkout: src/build is a
-    # directory junction to build/, so both paths resolve to the same file and
-    # the comparison is a tautology. Worse, on a Linux clone the junction does
-    # not exist at all, so it degraded to a warning. src/build and src/assets
-    # are no longer tracked (they were duplicating every binary in the repo);
-    # the real requirement is that the one artifact and its embedded inputs
-    # are present and non-empty.
-    embedded = (
-        "assets/wallpaper.webp",
-        "build/embed/su_daemon_aarch64_pie",
-        "build/oppo-findx8ultra/bin/preload.so",
-    )
-    for rel in embedded:
-        p = os.path.join(SRCDIR, rel)
-        if not os.path.exists(p):
-            failures.append(f"{rel} missing — the build needs it "
-                            f"(see README 'Build')")
-        elif os.path.getsize(p) == 0:
-            failures.append(f"{rel} is empty")
+        # 7. Embedded artifacts present & non-empty.
+        for rel in ("assets/wallpaper.webp", "build/embed/su_daemon_aarch64_pie",
+                    "build/oppo-findx8ultra/bin/preload.so"):
+            p = os.path.join(SRCDIR, rel)
+            if not os.path.exists(p):
+                failures.append(f"{rel} missing — the build needs it")
+            elif os.path.getsize(p) == 0:
+                failures.append(f"{rel} is empty")
 
-    # 8. AUDIT P-7 (round 4, 2026-12-12): no dirty-window function may emit
-    # exit(). This is the check the previous three rounds' text heuristics
-    # could not express; see check_dirty_window_exits() for the rationale.
-    n_checked, covered = check_dirty_window_exits()
-    if n_checked:
-        # AUDIT A-2 (round 7, 2026-12-12): state the COVERAGE, not just a
-        # count. The bare "N functions verified" line was read for four rounds
-        # as "the whole dirty window is clean" when it only meant "the listed
-        # functions are clean". Print the per-file breakdown so an omission
-        # (like main.c's) is visible instead of silent.
-        scope = ", ".join(f"{k}={v}" for k, v in sorted(covered.items()))
-        print(f"dirty-window exit check: {n_checked} functions verified "
-              f"[scope: {scope}]")
-        print("  NOTE: this is a per-function allowlist, NOT a call-graph "
-              "proof. A function reachable from the window but absent from "
-              "DIRTY_WINDOW_FUNCS is NOT checked — add it there.")
+        # 8. Dirty-window transitive call-graph closure check.
+        n_closed, files_cov = check_dirty_callgraph(tmpdir)
+        print(f"dirty-window call-graph closure: {n_closed} functions verified via BFS")
+        print("  coverage TUs:", ", ".join(files_cov))
 
     report()
     return 1 if failures else 0
