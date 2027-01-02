@@ -319,6 +319,8 @@ void prepare_slide_pselect_fdsets(fd_set *in, fd_set *out, fd_set *ex) {
             (slide_left == SLIDE_BOOTID_DATA) ? "bootid_data" : "sysctl_bootid",
             (unsigned long long)slide_left);
   }
+  slide_topo_parent = slide_parent;
+  slide_topo_left = slide_left;
   struct slide_waiter_word {
     int word;
     uint64_t value;
@@ -1256,6 +1258,9 @@ arm_kernel_dirty_guard();
       fsync(STDERR_FILENO);
       continue;
     }
+    /* Next pselect overwrites the boot_id render slot and loggers[1]; mark
+     * boot_id state dirty until restore_slide_boot_id() verifies repair. */
+    slide_bootid_verified = 0;
 
     int raw_fds[2];
     if (pipe(raw_fds) != 0) {

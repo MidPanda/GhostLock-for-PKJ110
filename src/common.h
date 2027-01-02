@@ -397,6 +397,14 @@ extern int boot_id_leak_is_kimage;
 extern int boot_id_leak_is_physmap;
 extern char slide_true_bootid[80];
 extern int slide_true_bootid_len;
+/* 1 while boot_id/loggers state is known clean or verified repaired; set to 0
+ * once slide pselect may have dirtied it until repair verifies clean. */
+extern int slide_bootid_verified;
+/* Actual slide rb_node topology (P = pc/parent, L = left) used in pselect; 0 =
+ * not explicitly recorded. rb_erase writes *L = P and *(P + 8) = L — *P is NOT
+ * written (loggers[0][1] keeps its &nfulnl_logger value). */
+extern uintptr_t slide_topo_parent;
+extern uintptr_t slide_topo_left;
 /* AUDIT A-10 (round 24): number of slide attempts that landed the GhostLock
  * store, i.e. how many times the boot_id render slot was dirtied. Non-zero
  * means a repair is owed before the process may exit. */
